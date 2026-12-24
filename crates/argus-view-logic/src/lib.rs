@@ -94,6 +94,7 @@ mod tests {
                 collapsed_sections: &empty_sec,
                 expanded_groups: &empty_grp,
                 collapsed_tree_pids: &empty_tree,
+                stability: None,
             },
         );
         assert_eq!(apps_rows.len(), 2); // SectionHeader(Apps) + AppGroup(Chrome)
@@ -113,6 +114,7 @@ mod tests {
                 collapsed_sections: &empty_sec,
                 expanded_groups: &empty_grp,
                 collapsed_tree_pids: &empty_tree,
+                stability: None,
             },
         );
         assert_eq!(tree_rows.len(), 2);
@@ -125,5 +127,144 @@ mod tests {
         assert_eq!(rate_scale::choose_rate_ceiling(60_000_000.0, 10_485_760.0), 104_857_600.0);
         assert_eq!(format::format_uptime(90_000), "1d 1h");
         assert_eq!(format::format_count(12_345), "12,345");
+    }
+
+    #[test]
+    fn anti_jitter_sort_prevents_micro_blips_and_ping_pong() {
+        use argus_core::types::{ProcId, ProcessCategory, ProcessInfo};
+        use rows::{
+            build_process_rows, row_stable_key, ProcessRow, ProcessViewMode, RowBuildOptions,
+            SortColumn, SortStability,
+        };
+        use std::collections::{HashMap, HashSet};
+
+        let make = |pid: i32, name: &str, cpu: f64, mem_mb: u64| ProcessInfo {
+            pid,
+            ppid: 1,
+            start_time_ticks: pid as u64 * 100,
+            name: name.into(),
+            display_name: name.into(),
+            app_group: name.into(),
+            category: ProcessCategory::App,
+            cpu_pct: cpu,
+            mem_rss_bytes: mem_mb * 1024 * 1024,
+            ..Default::default()
+        };
+
+        let empty_fav = HashSet::new();
+        let empty_sec = HashSet::new();
+        let empty_grp = HashSet::new();
+        let empty_tree = HashSet::new();
+        let empty_f64: HashMap<ProcId, f64> = HashMap::new();
+
+        // 1. Small CPU blip (0.8%) MUST NOT jump a tiny app above Chrome (8000 MiB)
+        let p_chrome = make(10, "Chrome", 0.0, 8000);
+        let p_blip = make(20, "SmallApp", 0.8, 50);
+        let mut scpu = HashMap::new();
+        scpu.insert(p_chrome.proc_id(), 0.0);
+        scpu.insert(p_blip.proc_id(), 0.8);
+        let prev = HashMap::new();
+
+        let rows1 = build_process_rows(
+            &[p_chrome.clone(), p_blip.clone()],
+            &RowBuildOptions {
+                mode: ProcessViewMode::Apps,
+                sort_col: SortColumn::Cpu,
+                sort_desc: true,
+                query: "",
+                hide_system: false,
+                only_favorites: false,
+                favorites: &empty_fav,
+                collapsed_sections: &empty_sec,
+                expanded_groups: &empty_grp,
+                collapsed_tree_pids: &empty_tree,
+                stability: Some(SortStability {
+                    smoothed_cpu: &scpu,
+                    smoothed_disk_read: &empty_f64,
+                    smoothed_disk_write: &empty_f64,
+                    smoothed_gpu: &empty_f64,
+                    prev_order: &prev,
+                    freeze_order: false,
+                }),
+            },
+        );
+        let first_pid = match &rows1[1] {
+            ProcessRow::Process { info, .. } => info.pid,
+            _ => -1,
+        };
+        assert_eq!(first_pid, 10, "Small 0.8% blip must NOT jump above Chrome");
+
+        // 2. Two active apps within hysteresis margin (45% vs 47%) MUST NOT ping-pong
+        let a = make(30, "Alpha", 45.0, 400);
+        let b = make(40, "Beta", 47.0, 400);
+        scpu.insert(a.proc_id(), 45.0);
+        scpu.insert(b.proc_id(), 47.0);
+        let mut prev2 = HashMap::new();
+        prev2.insert(row_stable_key(&ProcessRow::Process {
+            info: a.clone(),
+            depth: 0,
+            has_children: false,
+            expanded: false,
+            is_favorite: false,
+        }), 1);
+        prev2.insert(row_stable_key(&ProcessRow::Process {
+            info: b.clone(),
+            depth: 0,
+            has_children: false,
+            expanded: false,
+            is_favorite: false,
+        }), 2);
+
+        let rows2 = build_process_rows(
+            &[a.clone(), b.clone()],
+            &RowBuildOptions {
+                mode: ProcessViewMode::List,
+                sort_col: SortColumn::Cpu,
+                sort_desc: true,
+                query: "",
+                hide_system: false,
+                only_favorites: false,
+                favorites: &empty_fav,
+                collapsed_sections: &empty_sec,
+                expanded_groups: &empty_grp,
+                collapsed_tree_pids: &empty_tree,
+                stability: Some(SortStability {
+                    smoothed_cpu: &scpu,
+                    smoothed_disk_read: &empty_f64,
+                    smoothed_disk_write: &empty_f64,
+                    smoothed_gpu: &empty_f64,
+                    prev_order: &prev2,
+                    freeze_order: false,
+                }),
+            },
+        );
+        assert_eq!(match &rows2[0] { ProcessRow::Process { info, .. } => info.pid, _ => -1 }, 30);
+
+        // 3. Once Beta clearly surges ahead (55% >= 45% * 1.15), it cleanly overtakes Alpha!
+        scpu.insert(b.proc_id(), 55.0);
+        let rows3 = build_process_rows(
+            &[a, b],
+            &RowBuildOptions {
+                mode: ProcessViewMode::List,
+                sort_col: SortColumn::Cpu,
+                sort_desc: true,
+                query: "",
+                hide_system: false,
+                only_favorites: false,
+                favorites: &empty_fav,
+                collapsed_sections: &empty_sec,
+                expanded_groups: &empty_grp,
+                collapsed_tree_pids: &empty_tree,
+                stability: Some(SortStability {
+                    smoothed_cpu: &scpu,
+                    smoothed_disk_read: &empty_f64,
+                    smoothed_disk_write: &empty_f64,
+                    smoothed_gpu: &empty_f64,
+                    prev_order: &prev2,
+                    freeze_order: false,
+                }),
+            },
+        );
+        assert_eq!(match &rows3[0] { ProcessRow::Process { info, .. } => info.pid, _ => -1 }, 40);
     }
 }

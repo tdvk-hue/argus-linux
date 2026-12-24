@@ -184,6 +184,7 @@ fn render_preview_png(
                     collapsed_sections: &st.collapsed_sections,
                     expanded_groups: &st.expanded_groups,
                     collapsed_tree_pids: &st.collapsed_tree_pids,
+                    stability: None,
                 },
             );
             rows.iter()

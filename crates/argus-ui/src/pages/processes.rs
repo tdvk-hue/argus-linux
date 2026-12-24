@@ -13,7 +13,8 @@ use argus_view_logic::format::{
 use argus_view_logic::heat::{memory_heat_alpha, percent_heat_alpha, rate_heat_alpha};
 use argus_view_logic::rate_scale::choose_rate_ceiling;
 use argus_view_logic::rows::{
-    build_process_rows, ProcessRow, ProcessViewMode, RowBuildOptions, SortColumn,
+    build_process_rows, row_stable_key, ProcessRow, ProcessViewMode, RowBuildOptions, SortColumn,
+    SortStability,
 };
 use argus_view_logic::treemap::{layout_treemap, TreemapInput};
 use gtk::prelude::*;
@@ -472,6 +473,20 @@ pub fn build_processes_page(
         .vexpand(true)
         .child(&list_view)
         .build();
+    // Freeze row reordering automatically while the mouse pointer is over the process list
+    // so rows never dodge your click or right-click (live numbers still update smoothly in place!)
+    {
+        let motion = gtk::EventControllerMotion::new();
+        let st_enter = state.clone();
+        motion.connect_enter(move |_, _, _| {
+            st_enter.borrow_mut().proc_list_hovered = true;
+        });
+        let st_leave = state.clone();
+        motion.connect_leave(move |_| {
+            st_leave.borrow_mut().proc_list_hovered = false;
+        });
+        list_scroll.add_controller(motion);
+    }
     left_panel.append(&list_scroll);
 
     // Distribution Treemap View (honors search, favorites, hide-system + deterministic stable colors!)
@@ -1558,19 +1573,62 @@ pub fn refresh_processes_page(
             // Hold list reordering while the user has a right-click menu open!
             None
         } else {
-            let opts = RowBuildOptions {
-                mode: st.proc_view_mode,
-                sort_col: st.sort_col,
-                sort_desc: st.sort_desc,
-                query: &st.search_query,
-                hide_system: st.prefs.hide_system_procs,
-                only_favorites: st.only_favorites,
-                favorites: &st.favorites,
-                collapsed_sections: &st.collapsed_sections,
-                expanded_groups: &st.expanded_groups,
-                collapsed_tree_pids: &st.collapsed_tree_pids,
+            let cur_sig = (
+                st.proc_view_mode,
+                st.sort_col,
+                st.sort_desc,
+                st.search_query.clone(),
+                st.prefs.hide_system_procs,
+                st.only_favorites,
+            );
+            let user_changed_sort = cur_sig != st.proc_sort_sig;
+            drop(st);
+
+            let mut st = state.borrow_mut();
+            if user_changed_sort {
+                st.proc_sort_sig = cur_sig;
+                st.proc_prev_order.clear();
+            }
+
+            // Reorder calmly every 2.0s (and NEVER while the pointer hovers over the list!)
+            // unless the user explicitly changed sort/search/filter/mode.
+            let cooldown_active = !user_changed_sort
+                && !st.proc_prev_order.is_empty()
+                && (st.proc_list_hovered
+                    || st.proc_last_reorder.elapsed() < std::time::Duration::from_secs(2));
+
+            let built = {
+                let opts = RowBuildOptions {
+                    mode: st.proc_view_mode,
+                    sort_col: st.sort_col,
+                    sort_desc: st.sort_desc,
+                    query: &st.search_query,
+                    hide_system: st.prefs.hide_system_procs,
+                    only_favorites: st.only_favorites,
+                    favorites: &st.favorites,
+                    collapsed_sections: &st.collapsed_sections,
+                    expanded_groups: &st.expanded_groups,
+                    collapsed_tree_pids: &st.collapsed_tree_pids,
+                    stability: Some(SortStability {
+                        smoothed_cpu: &st.smooth_cpu,
+                        smoothed_disk_read: &st.smooth_disk_read,
+                        smoothed_disk_write: &st.smooth_disk_write,
+                        smoothed_gpu: &st.smooth_gpu,
+                        prev_order: &st.proc_prev_order,
+                        freeze_order: cooldown_active,
+                    }),
+                };
+                build_process_rows(&st.snapshot.processes, &opts)
             };
-            Some(build_process_rows(&st.snapshot.processes, &opts))
+
+            if !cooldown_active {
+                st.proc_prev_order.clear();
+                for (idx, row) in built.iter().enumerate() {
+                    st.proc_prev_order.insert(row_stable_key(row), idx);
+                }
+                st.proc_last_reorder = std::time::Instant::now();
+            }
+            Some(built)
         }
     };
 

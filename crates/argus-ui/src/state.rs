@@ -151,6 +151,16 @@ pub struct AppState {
     pub treemap_metric: TreemapMetric,
     pub last_treemap_rects: Vec<TreemapRect>,
 
+    // Anti-jitter sort stabilization (EMA smoothed sort scores + hover/cooldown sticky order!)
+    pub smooth_cpu: HashMap<ProcId, f64>,
+    pub smooth_disk_read: HashMap<ProcId, f64>,
+    pub smooth_disk_write: HashMap<ProcId, f64>,
+    pub smooth_gpu: HashMap<ProcId, f64>,
+    pub proc_prev_order: HashMap<String, usize>,
+    pub proc_last_reorder: Instant,
+    pub proc_list_hovered: bool,
+    pub proc_sort_sig: (ProcessViewMode, SortColumn, bool, String, bool, bool),
+
     // Performance state
     pub perf_device: PerfDevice,
     pub cpu_per_core_view: bool,
@@ -225,6 +235,21 @@ impl AppState {
             selected_procs: HashSet::new(),
             treemap_metric: TreemapMetric::Memory,
             last_treemap_rects: Vec::new(),
+            smooth_cpu: HashMap::new(),
+            smooth_disk_read: HashMap::new(),
+            smooth_disk_write: HashMap::new(),
+            smooth_gpu: HashMap::new(),
+            proc_prev_order: HashMap::new(),
+            proc_last_reorder: Instant::now(),
+            proc_list_hovered: false,
+            proc_sort_sig: (
+                ProcessViewMode::Apps,
+                SortColumn::Cpu,
+                true,
+                String::new(),
+                false,
+                false,
+            ),
             perf_device: PerfDevice::Cpu,
             cpu_per_core_view: true,
             perf_hover_x: None,
@@ -341,7 +366,7 @@ impl AppState {
             push_pt(&mut self.sensor_max_temp_hist, ts, max_t);
         }
 
-        // Discard expired/reused process selections immediately!
+        // Discard expired/reused process selections & update EMA-smoothed sort scores!
         let live_ids: HashSet<ProcId> = snap.processes.iter().map(|p| p.proc_id()).collect();
         self.selected_procs.retain(|id| live_ids.contains(id));
         if let Some(sel) = self.selected_proc {
@@ -350,6 +375,19 @@ impl AppState {
             }
         }
         self.proc_cpu_hist.retain(|id, _| live_ids.contains(id));
+        self.smooth_cpu.retain(|id, _| live_ids.contains(id));
+        self.smooth_disk_read.retain(|id, _| live_ids.contains(id));
+        self.smooth_disk_write.retain(|id, _| live_ids.contains(id));
+        self.smooth_gpu.retain(|id, _| live_ids.contains(id));
+
+        const EMA_ALPHA: f64 = 0.28;
+        for p in &snap.processes {
+            let id = p.proc_id();
+            update_ema(&mut self.smooth_cpu, id, p.cpu_pct, EMA_ALPHA);
+            update_ema(&mut self.smooth_disk_read, id, p.disk_read_bps, EMA_ALPHA);
+            update_ema(&mut self.smooth_disk_write, id, p.disk_write_bps, EMA_ALPHA);
+            update_ema(&mut self.smooth_gpu, id, p.gpu_pct, EMA_ALPHA);
+        }
 
         if let Some(sel) = self.selected_proc {
             if let Some(p) = snap.processes.iter().find(|p| p.proc_id() == sel) {
@@ -414,6 +452,12 @@ impl AppState {
         self.prefs.favorites = self.favorites.iter().cloned().collect();
         self.prefs.save();
     }
+}
+
+fn update_ema(map: &mut HashMap<ProcId, f64>, id: ProcId, sample: f64, alpha: f64) {
+    map.entry(id)
+        .and_modify(|v| *v = alpha * sample + (1.0 - alpha) * (*v))
+        .or_insert(sample);
 }
 
 fn push_pt(ring: &mut VecDeque<TimePoint>, ts_ms: i64, val: f64) {

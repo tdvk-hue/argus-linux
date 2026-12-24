@@ -59,6 +59,17 @@ pub enum ProcessRow {
     },
 }
 
+/// Optional anti-jitter sorting context: combines EMA-smoothed dynamic metrics, deadzone floors,
+/// hysteresis swap margins, and hover/cooldown order freezing so apps don't jump around constantly.
+pub struct SortStability<'a> {
+    pub smoothed_cpu: &'a HashMap<ProcId, f64>,
+    pub smoothed_disk_read: &'a HashMap<ProcId, f64>,
+    pub smoothed_disk_write: &'a HashMap<ProcId, f64>,
+    pub smoothed_gpu: &'a HashMap<ProcId, f64>,
+    pub prev_order: &'a HashMap<String, usize>,
+    pub freeze_order: bool,
+}
+
 pub struct RowBuildOptions<'a> {
     pub mode: ProcessViewMode,
     pub sort_col: SortColumn,
@@ -70,6 +81,16 @@ pub struct RowBuildOptions<'a> {
     pub collapsed_sections: &'a HashSet<ProcessCategory>,
     pub expanded_groups: &'a HashSet<String>,
     pub collapsed_tree_pids: &'a HashSet<i32>,
+    pub stability: Option<SortStability<'a>>,
+}
+
+/// Stable identity key for a displayed process row, used for sticky anti-jitter ordering.
+pub fn row_stable_key(row: &ProcessRow) -> String {
+    match row {
+        ProcessRow::SectionHeader { category, .. } => format!("sec:{category:?}"),
+        ProcessRow::AppGroup { key, .. } => format!("grp:{key}"),
+        ProcessRow::Process { info, .. } => format!("proc:{}:{}", info.pid, info.start_time_ticks),
+    }
 }
 
 pub fn build_process_rows(procs: &[ProcessInfo], opts: &RowBuildOptions<'_>) -> Vec<ProcessRow> {
@@ -155,17 +176,15 @@ fn build_apps_rows(filtered: &[&ProcessInfo], opts: &RowBuildOptions<'_>) -> Vec
             continue;
         }
 
-        // Pre-sort each group's members deterministically by (pid) first so group tie-breaking is 100% stable!
+        // Pre-sort each group's members deterministically, then apply calm anti-jitter group sorting!
         let mut group_vec: Vec<(String, Vec<&ProcessInfo>)> = groups
             .into_iter()
             .map(|(k, mut members)| {
-                members.sort_by(|a, b| compare_procs(a, b, opts.sort_col, opts.sort_desc));
+                sort_procs_smart(&mut members, opts);
                 (k, members)
             })
             .collect();
-        group_vec.sort_by(|(ka, a), (kb, b)| {
-            compare_groups(ka, a, kb, b, opts.sort_col, opts.sort_desc)
-        });
+        sort_groups_smart(&mut group_vec, opts);
 
         for (gkey, members) in group_vec {
             let is_fav = members.iter().any(|p| {
@@ -257,9 +276,9 @@ fn build_tree_rows(filtered: &[&ProcessInfo], opts: &RowBuildOptions<'_>) -> Vec
         }
     }
 
-    roots.sort_by(|a, b| compare_procs(a, b, opts.sort_col, opts.sort_desc));
+    sort_procs_smart(&mut roots, opts);
     for list in children.values_mut() {
-        list.sort_by(|a, b| compare_procs(a, b, opts.sort_col, opts.sort_desc));
+        sort_procs_smart(list, opts);
     }
 
     let mut out = Vec::with_capacity(filtered.len());
@@ -306,7 +325,7 @@ fn build_tree_rows(filtered: &[&ProcessInfo], opts: &RowBuildOptions<'_>) -> Vec
 
 fn build_flat_rows(filtered: &[&ProcessInfo], opts: &RowBuildOptions<'_>) -> Vec<ProcessRow> {
     let mut list = filtered.to_vec();
-    list.sort_by(|a, b| compare_procs(a, b, opts.sort_col, opts.sort_desc));
+    sort_procs_smart(&mut list, opts);
     list.into_iter()
         .map(|p| {
             let is_fav = opts.favorites.contains(&p.app_group.to_lowercase())
@@ -404,4 +423,281 @@ fn compare_groups(
     let mem_b: u64 = b.iter().map(|p| p.mem_rss_bytes).sum();
     ord.then_with(|| mem_b.cmp(&mem_a))
         .then_with(|| ka.cmp(kb))
+}
+
+fn proc_key(p: &ProcessInfo) -> String {
+    format!("proc:{}:{}", p.pid, p.start_time_ticks)
+}
+
+fn group_row_key(gkey: &str, members: &[&ProcessInfo]) -> String {
+    if members.len() == 1 {
+        proc_key(members[0])
+    } else {
+        format!("grp:{gkey}")
+    }
+}
+
+fn effective_proc_metric(p: &ProcessInfo, col: SortColumn, stab: Option<&SortStability<'_>>) -> f64 {
+    let id = p.proc_id();
+    match col {
+        SortColumn::Cpu => {
+            let v = stab
+                .and_then(|s| s.smoothed_cpu.get(&id).copied())
+                .unwrap_or(p.cpu_pct);
+            if v < 1.0 { 0.0 } else { v }
+        }
+        SortColumn::DiskRead => {
+            let v = stab
+                .and_then(|s| s.smoothed_disk_read.get(&id).copied())
+                .unwrap_or(p.disk_read_bps);
+            if v < 262_144.0 { 0.0 } else { v }
+        }
+        SortColumn::DiskWrite => {
+            let v = stab
+                .and_then(|s| s.smoothed_disk_write.get(&id).copied())
+                .unwrap_or(p.disk_write_bps);
+            if v < 262_144.0 { 0.0 } else { v }
+        }
+        SortColumn::Gpu => {
+            let v = stab
+                .and_then(|s| s.smoothed_gpu.get(&id).copied())
+                .unwrap_or(p.gpu_pct);
+            if v < 1.5 { 0.0 } else { v }
+        }
+        SortColumn::Memory => p.mem_rss_bytes as f64,
+        SortColumn::Name | SortColumn::Pid => 0.0,
+    }
+}
+
+fn effective_group_metric(
+    members: &[&ProcessInfo],
+    col: SortColumn,
+    stab: Option<&SortStability<'_>>,
+) -> f64 {
+    match col {
+        SortColumn::Cpu => {
+            let sum: f64 = members
+                .iter()
+                .map(|p| {
+                    stab.and_then(|s| s.smoothed_cpu.get(&p.proc_id()).copied())
+                        .unwrap_or(p.cpu_pct)
+                })
+                .sum();
+            if sum < 1.5 { 0.0 } else { sum }
+        }
+        SortColumn::DiskRead => {
+            let sum: f64 = members
+                .iter()
+                .map(|p| {
+                    stab.and_then(|s| s.smoothed_disk_read.get(&p.proc_id()).copied())
+                        .unwrap_or(p.disk_read_bps)
+                })
+                .sum();
+            if sum < 262_144.0 { 0.0 } else { sum }
+        }
+        SortColumn::DiskWrite => {
+            let sum: f64 = members
+                .iter()
+                .map(|p| {
+                    stab.and_then(|s| s.smoothed_disk_write.get(&p.proc_id()).copied())
+                        .unwrap_or(p.disk_write_bps)
+                })
+                .sum();
+            if sum < 262_144.0 { 0.0 } else { sum }
+        }
+        SortColumn::Gpu => {
+            let sum: f64 = members
+                .iter()
+                .map(|p| {
+                    stab.and_then(|s| s.smoothed_gpu.get(&p.proc_id()).copied())
+                        .unwrap_or(p.gpu_pct)
+                })
+                .sum();
+            if sum < 1.5 { 0.0 } else { sum }
+        }
+        SortColumn::Memory => members.iter().map(|p| p.mem_rss_bytes).sum::<u64>() as f64,
+        SortColumn::Name | SortColumn::Pid => 0.0,
+    }
+}
+
+fn hysteresis_margins(col: SortColumn) -> (f64, f64) {
+    match col {
+        SortColumn::Cpu | SortColumn::Gpu => (1.5, 0.15),
+        SortColumn::DiskRead | SortColumn::DiskWrite => (524_288.0, 0.20),
+        SortColumn::Memory => (33_554_432.0, 0.05), // 32 MiB & 5%
+        SortColumn::Name | SortColumn::Pid => (0.0, 0.0),
+    }
+}
+
+/// Calmly stabilizes descending dynamic lists (CPU / Memory / Disk / GPU):
+/// - If `freeze_order` is true (mouse hovering or within reorder cooldown), preserves `prev_order` exactly.
+/// - Otherwise, active items rise above idle items, idle items stay anchored by Memory/Name, and
+///   two previously ordered active items only swap when the challenger beats the incumbent by both
+///   absolute and relative hysteresis margins!
+fn stabilize_by_score<T, FKey, FScore, FTie>(
+    items: &mut Vec<T>,
+    col: SortColumn,
+    desc: bool,
+    stab: Option<&SortStability<'_>>,
+    key_fn: FKey,
+    score_fn: FScore,
+    tie_fn: FTie,
+) where
+    FKey: Fn(&T) -> String,
+    FScore: Fn(&T) -> f64,
+    FTie: Fn(&T, &T) -> std::cmp::Ordering,
+{
+    let Some(stab) = stab else {
+        items.sort_by(|a, b| {
+            let sa = score_fn(a);
+            let sb = score_fn(b);
+            let ord = sa.partial_cmp(&sb).unwrap_or(std::cmp::Ordering::Equal);
+            let ord = if desc { ord.reverse() } else { ord };
+            ord.then_with(|| tie_fn(a, b))
+        });
+        return;
+    };
+
+    // Frozen order (mouse hover or inside 2s reorder cooldown): keep existing ranks pinned in place!
+    if stab.freeze_order && !stab.prev_order.is_empty() {
+        items.sort_by(|a, b| {
+            let ra = stab.prev_order.get(&key_fn(a));
+            let rb = stab.prev_order.get(&key_fn(b));
+            match (ra, rb) {
+                (Some(pa), Some(pb)) => pa.cmp(pb),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => {
+                    let ord = score_fn(a)
+                        .partial_cmp(&score_fn(b))
+                        .unwrap_or(std::cmp::Ordering::Equal);
+                    let ord = if desc { ord.reverse() } else { ord };
+                    ord.then_with(|| tie_fn(a, b))
+                }
+            }
+        });
+        return;
+    }
+
+    if !desc || matches!(col, SortColumn::Name | SortColumn::Pid) {
+        items.sort_by(|a, b| {
+            let ord = score_fn(a)
+                .partial_cmp(&score_fn(b))
+                .unwrap_or(std::cmp::Ordering::Equal);
+            let ord = if desc { ord.reverse() } else { ord };
+            ord.then_with(|| tie_fn(a, b))
+        });
+        return;
+    }
+
+    let (abs_margin, rel_margin) = hysteresis_margins(col);
+
+    // Split active vs idle (for Memory, all non-zero rows are active)
+    let mut active = Vec::new();
+    let mut idle = Vec::new();
+    for it in items.drain(..) {
+        if score_fn(&it) > 0.0 {
+            active.push(it);
+        } else {
+            idle.push(it);
+        }
+    }
+
+    // Idle tier: calm deterministic order (Memory desc -> Name -> PID), NEVER jittered by micro-CPU blips!
+    idle.sort_by(&tie_fn);
+
+    // Active tier: start with previously ranked items in their prior order (so close ties stay put),
+    // then bubble-promote only when a challenger clearly clears the hysteresis margin!
+    let mut known_active = Vec::new();
+    let mut new_active = Vec::new();
+    for it in active {
+        if stab.prev_order.contains_key(&key_fn(&it)) {
+            known_active.push(it);
+        } else {
+            new_active.push(it);
+        }
+    }
+    known_active.sort_by_key(|it| *stab.prev_order.get(&key_fn(it)).unwrap_or(&usize::MAX));
+
+    // Hysteresis insertion pass over known active items
+    let mut ordered: Vec<T> = Vec::with_capacity(known_active.len() + new_active.len());
+    for item in known_active {
+        let s_new = score_fn(&item);
+        let mut insert_at = ordered.len();
+        for idx in (0..ordered.len()).rev() {
+            let s_inc = score_fn(&ordered[idx]);
+            if s_new >= s_inc + abs_margin && s_new >= s_inc * (1.0 + rel_margin) {
+                insert_at = idx;
+            } else {
+                break;
+            }
+        }
+        ordered.insert(insert_at, item);
+    }
+
+    // Insert brand-new active items cleanly at their natural score position
+    new_active.sort_by(|a, b| {
+        score_fn(b)
+            .partial_cmp(&score_fn(a))
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| tie_fn(a, b))
+    });
+    for item in new_active {
+        let s_new = score_fn(&item);
+        let pos = ordered
+            .iter()
+            .position(|inc| s_new > score_fn(inc))
+            .unwrap_or(ordered.len());
+        ordered.insert(pos, item);
+    }
+
+    items.extend(ordered);
+    items.extend(idle);
+}
+
+fn sort_procs_smart(procs: &mut Vec<&ProcessInfo>, opts: &RowBuildOptions<'_>) {
+    if matches!(opts.sort_col, SortColumn::Name | SortColumn::Pid) {
+        procs.sort_by(|a, b| compare_procs(a, b, opts.sort_col, opts.sort_desc));
+        return;
+    }
+    let stab = opts.stability.as_ref();
+    stabilize_by_score(
+        procs,
+        opts.sort_col,
+        opts.sort_desc,
+        stab,
+        |p| proc_key(p),
+        |p| effective_proc_metric(p, opts.sort_col, stab),
+        |a, b| {
+            // Quantize tie-break memory into 8 MiB bands so tiny KB swings don't shuffle idle rows
+            let ma = a.mem_rss_bytes / (8 * 1024 * 1024);
+            let mb = b.mem_rss_bytes / (8 * 1024 * 1024);
+            mb.cmp(&ma)
+                .then_with(|| a.display_name.to_lowercase().cmp(&b.display_name.to_lowercase()))
+                .then_with(|| a.pid.cmp(&b.pid))
+        },
+    );
+}
+
+fn sort_groups_smart(groups: &mut Vec<(String, Vec<&ProcessInfo>)>, opts: &RowBuildOptions<'_>) {
+    if matches!(opts.sort_col, SortColumn::Name | SortColumn::Pid) {
+        groups.sort_by(|(ka, a), (kb, b)| {
+            compare_groups(ka, a, kb, b, opts.sort_col, opts.sort_desc)
+        });
+        return;
+    }
+    let stab = opts.stability.as_ref();
+    stabilize_by_score(
+        groups,
+        opts.sort_col,
+        opts.sort_desc,
+        stab,
+        |(k, m)| group_row_key(k, m),
+        |(_, m)| effective_group_metric(m, opts.sort_col, stab),
+        |(ka, a), (kb, b)| {
+            let ma = a.iter().map(|p| p.mem_rss_bytes).sum::<u64>() / (8 * 1024 * 1024);
+            let mb = b.iter().map(|p| p.mem_rss_bytes).sum::<u64>() / (8 * 1024 * 1024);
+            mb.cmp(&ma).then_with(|| ka.cmp(kb))
+        },
+    );
 }
