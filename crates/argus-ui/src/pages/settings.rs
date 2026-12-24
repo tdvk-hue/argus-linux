@@ -116,7 +116,13 @@ pub fn refresh_settings_page(
     let spd_lbl = gtk::Label::new(Some("Update speed:"));
     spd_lbl.add_css_class("argus-muted");
     spd_row.append(&spd_lbl);
-    for (lbl, ms) in [("0.5 s", 500), ("1 s", 1000), ("2 s", 2000), ("5 s", 5000)] {
+    for (lbl, ms) in [
+        ("0.25 s", 250),
+        ("0.5 s", 500),
+        ("1 s", 1000),
+        ("2 s", 2000),
+        ("5 s", 5000),
+    ] {
         let btn = gtk::Button::with_label(lbl);
         btn.add_css_class(if cur_ms == ms {
             "argus-btn-accent"

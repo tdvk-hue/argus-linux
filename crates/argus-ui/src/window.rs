@@ -5,9 +5,11 @@ use crate::pages::filelocks::{
     build_filelocks_page, refresh_filelocks_page, trigger_file_lock_scan,
 };
 use crate::pages::history::{build_history_page, refresh_history_page};
-use crate::pages::performance::{build_performance_page, refresh_performance_page};
+use crate::pages::performance::{
+    build_performance_page, queue_performance_charts, refresh_performance_page,
+};
 use crate::pages::processes::{
-    build_processes_page, refresh_processes_page, show_confirm_dialog,
+    build_processes_page, queue_processes_charts, refresh_processes_page, show_confirm_dialog,
 };
 use crate::pages::services::{build_services_page, refresh_services_page};
 use crate::pages::settings::{build_settings_page, refresh_settings_page};
@@ -27,7 +29,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub struct ArgusWindow {
     pub window: gtk::Window,
@@ -588,11 +590,13 @@ pub fn build_argus_window(
                 if st.paused {
                     pause_c.set_label("Paused (Space to resume)");
                 } else {
-                    let secs = st.prefs.update_interval_ms as f64 / 1000.0;
-                    if secs < 1.0 {
-                        pause_c.set_label(&format!("Updates every {:.1} s", secs));
+                    let ms = st.prefs.update_interval_ms;
+                    if ms % 1000 == 0 {
+                        pause_c.set_label(&format!("Updates every {} s", ms / 1000));
+                    } else if ms % 100 == 0 {
+                        pause_c.set_label(&format!("Updates every {:.1} s", ms as f64 / 1000.0));
                     } else {
-                        pause_c.set_label(&format!("Updates every {:.0} s", secs));
+                        pause_c.set_label(&format!("Updates every {:.2} s", ms as f64 / 1000.0));
                     }
                 }
 
@@ -852,17 +856,19 @@ pub fn build_argus_window(
             let stp = stop_atomic.clone();
             let slot = latest_slot.clone();
             let jh = std::thread::spawn(move || {
+                let mut next_deadline = Instant::now()
+                    + Duration::from_millis(iv.load(Ordering::Relaxed).clamp(250, 10_000));
                 while !stp.load(Ordering::Relaxed) {
                     let wait_ms = iv.load(Ordering::Relaxed).clamp(250, 10_000);
-                    let mut slept = 0u64;
-                    while slept < wait_ms && !stp.load(Ordering::Relaxed) {
-                        let step = (wait_ms - slept).min(150);
-                        std::thread::sleep(Duration::from_millis(step));
-                        slept += step;
+                    let now = Instant::now();
+                    if next_deadline > now {
+                        let rem = next_deadline - now;
+                        let step = rem.min(Duration::from_millis(40));
+                        std::thread::sleep(step);
+                        continue;
                     }
-                    if stp.load(Ordering::Relaxed) {
-                        break;
-                    }
+                    // Advance deadline cleanly without drifting by sample_time
+                    next_deadline = now + Duration::from_millis(wait_ms);
                     if pa.load(Ordering::Relaxed) {
                         continue;
                     }
@@ -893,53 +899,66 @@ pub fn build_argus_window(
             });
         }
 
+        // VSync-synced frame clock (60–144 FPS): sub-frame snapshot intake + silky continuous chart glide!
         let st_c = state.clone();
         let ref_c = refresh_fn.clone();
         let th_c = on_theme_change.clone();
-        let toast_ticks = Rc::new(RefCell::new(0u8));
+        let proc_p = proc_page.clone();
+        let perf_p = perf_page.clone();
+        let last_omarchy_check = Rc::new(RefCell::new(Instant::now()));
+        let toast_started = Rc::new(RefCell::new(None::<Instant>));
 
-        glib::timeout_add_local(Duration::from_millis(160), move || {
+        window.add_tick_callback(move |_, _| {
             if stop_atomic.load(Ordering::Relaxed) {
                 return glib::ControlFlow::Break;
             }
 
-            {
+            let (page, paused, theme_mode) = {
                 let st = st_c.borrow();
                 paused_atomic.store(st.paused, Ordering::Relaxed);
                 interval_atomic.store(st.prefs.update_interval_ms, Ordering::Relaxed);
-            }
-
-            // Live Omarchy theme hot-reload via content fingerprint!
-            let need_theme_reload = {
-                let st = st_c.borrow();
-                st.prefs.theme_mode == ThemeMode::AutoOmarchy
-                    && omarchy_theme_fingerprint() != st.omarchy_fingerprint
+                (st.active_page, st.paused, st.prefs.theme_mode)
             };
-            if need_theme_reload {
-                th_c();
+
+            // Check Omarchy theme changes at most twice per second (zero disk I/O at 60 FPS)
+            if theme_mode == ThemeMode::AutoOmarchy
+                && last_omarchy_check.borrow().elapsed() >= Duration::from_millis(500)
+            {
+                *last_omarchy_check.borrow_mut() = Instant::now();
+                let need_theme_reload =
+                    omarchy_theme_fingerprint() != st_c.borrow().omarchy_fingerprint;
+                if need_theme_reload {
+                    th_c();
+                }
             }
 
             // Auto-clear status toast after ~3.5 seconds
             if st_c.borrow().status_toast.is_some() {
-                let mut tt = toast_ticks.borrow_mut();
-                *tt += 1;
-                if *tt >= 22 {
-                    *tt = 0;
+                let mut ts = toast_started.borrow_mut();
+                let start = *ts.get_or_insert_with(Instant::now);
+                if start.elapsed() >= Duration::from_millis(3500) {
+                    *ts = None;
+                    drop(ts);
                     st_c.borrow_mut().status_toast = None;
                     ref_c();
                 }
             } else {
-                *toast_ticks.borrow_mut() = 0;
+                *toast_started.borrow_mut() = None;
             }
 
-            // Bounded single-slot latest snapshot intake (never backs up, never blocks UI!)
+            // Bounded single-slot latest snapshot intake (sub-frame latency — zero 160ms polling lag!)
             let latest = latest_slot.lock().ok().and_then(|mut g| g.take());
             if let Some(snap) = latest {
                 st_c.borrow_mut().push_snapshot(snap, true);
-                let page = st_c.borrow().active_page;
-                // Only auto-refresh live telemetry pages (don't disturb Services/History/Settings!)
                 if matches!(page, PageId::Processes | PageId::Performance) {
                     ref_c();
+                }
+            } else if !paused {
+                // Smooth VSync chart glide between telemetry ticks (zero process-table/layout work!)
+                match page {
+                    PageId::Processes => queue_processes_charts(&proc_p),
+                    PageId::Performance => queue_performance_charts(&perf_p),
+                    _ => {}
                 }
             }
             glib::ControlFlow::Continue

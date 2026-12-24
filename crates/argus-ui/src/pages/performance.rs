@@ -203,7 +203,7 @@ fn rebuild_rail(
         on_refresh.clone(),
         |st, cr, w, h| {
             let hist = points_vec(&st.cpu_hist);
-            draw_mini_sparkline(cr, w, h, &hist, 100.0, st.palette.cpu, &st.palette);
+            draw_mini_sparkline(cr, w, h, &hist, 100.0, st.chart_time_window(), st.palette.cpu, &st.palette);
         },
     ));
 
@@ -214,7 +214,7 @@ fn rebuild_rail(
         on_refresh.clone(),
         |st, cr, w, h| {
             let hist = points_vec(&st.mem_hist);
-            draw_mini_sparkline(cr, w, h, &hist, 100.0, st.palette.mem, &st.palette);
+            draw_mini_sparkline(cr, w, h, &hist, 100.0, st.chart_time_window(), st.palette.mem, &st.palette);
         },
     ));
 
@@ -234,7 +234,7 @@ fn rebuild_rail(
                     .unwrap_or_default();
                 let peak = hist.iter().map(|p| p.val).fold(0.0f64, f64::max);
                 let ceil = choose_rate_ceiling(peak, 10_485_760.0);
-                draw_mini_sparkline(cr, w, h, &hist, ceil, st.palette.disk, &st.palette);
+                draw_mini_sparkline(cr, w, h, &hist, ceil, st.chart_time_window(), st.palette.disk, &st.palette);
             },
         ));
     }
@@ -255,7 +255,7 @@ fn rebuild_rail(
                     .unwrap_or_default();
                 let peak = hist.iter().map(|p| p.val).fold(0.0f64, f64::max);
                 let ceil = choose_rate_ceiling(peak, 5_242_880.0);
-                draw_mini_sparkline(cr, w, h, &hist, ceil, st.palette.net, &st.palette);
+                draw_mini_sparkline(cr, w, h, &hist, ceil, st.chart_time_window(), st.palette.net, &st.palette);
             },
         ));
     }
@@ -274,7 +274,7 @@ fn rebuild_rail(
                     .get(&gid_draw)
                     .map(points_vec)
                     .unwrap_or_default();
-                draw_mini_sparkline(cr, w, h, &hist, 100.0, st.palette.gpu, &st.palette);
+                draw_mini_sparkline(cr, w, h, &hist, 100.0, st.chart_time_window(), st.palette.gpu, &st.palette);
             },
         ));
     }
@@ -287,7 +287,7 @@ fn rebuild_rail(
         on_refresh,
         |st, cr, w, h| {
             let hist = points_vec(&st.sensor_max_temp_hist);
-            draw_mini_sparkline(cr, w, h, &hist, 110.0, st.palette.temp, &st.palette);
+            draw_mini_sparkline(cr, w, h, &hist, 110.0, st.chart_time_window(), st.palette.temp, &st.palette);
         },
     ));
 
@@ -546,6 +546,7 @@ fn build_cpu_detail(
                 kernel.as_deref(),
                 "Kernel",
                 100.0,
+                st.chart_time_window(),
                 st.palette.cpu,
                 Some(st.palette.cpu),
                 true,
@@ -605,7 +606,7 @@ fn build_cpu_detail(
                     .get(&cid)
                     .map(points_vec)
                     .unwrap_or_default();
-                draw_mini_sparkline(cr, w as f64, h as f64, &hist, 100.0, st.palette.cpu, &st.palette);
+                draw_mini_sparkline(cr, w as f64, h as f64, &hist, 100.0, st.chart_time_window(), st.palette.cpu, &st.palette);
             });
             tile.append(&area);
             grid.attach(&tile, (idx % cols) as i32, (idx / cols) as i32, 1, 1);
@@ -661,6 +662,7 @@ fn build_memory_detail(container: &gtk::Box, state: Rc<RefCell<AppState>>) -> Li
                 None,
                 "",
                 100.0,
+                st.chart_time_window(),
                 st.palette.mem,
                 None,
                 false,
@@ -776,6 +778,7 @@ fn build_disk_detail(container: &gtk::Box, name: &str, state: Rc<RefCell<AppStat
                 Some(&w_hist),
                 "Write",
                 ceil,
+                st.chart_time_window(),
                 st.palette.disk,
                 Some(st.palette.accent),
                 true,
@@ -845,6 +848,7 @@ fn build_network_detail(
                 Some(&tx),
                 "TX",
                 ceil,
+                st.chart_time_window(),
                 st.palette.net,
                 Some(st.palette.cpu),
                 true,
@@ -916,6 +920,7 @@ fn build_gpu_detail(container: &gtk::Box, id: &str, state: Rc<RefCell<AppState>>
                 None,
                 "",
                 100.0,
+                st.chart_time_window(),
                 st.palette.gpu,
                 None,
                 false,
@@ -1280,5 +1285,20 @@ fn empty_handles() -> LiveDetailHandles {
         core_labels: Vec::new(),
         top_summary_labels: Vec::new(),
         metric_labels: Vec::new(),
+    }
+}
+
+/// Lightweight 60+ FPS VSync chart redraw for Performance page (zero layout/widget churn!).
+pub fn queue_performance_charts(w: &PerformanceWidgets) {
+    for h in w.rail_handles.borrow().iter() {
+        h.spark.queue_draw();
+    }
+    if let Some(ref det) = *w.detail_handles.borrow() {
+        if let Some(ref c) = det.main_chart {
+            c.queue_draw();
+        }
+        for ec in &det.extra_charts {
+            ec.queue_draw();
+        }
     }
 }

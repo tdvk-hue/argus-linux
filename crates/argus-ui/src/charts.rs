@@ -1,4 +1,4 @@
-use crate::state::TimePoint;
+use crate::state::{ChartTimeWindow, TimePoint};
 use crate::theme::{Palette, Rgba};
 use argus_core::types::HistoryRecord;
 use argus_view_logic::format::format_rate_nonzero;
@@ -56,6 +56,7 @@ pub fn draw_kpi_card(
     scale_label: &str,
     samples: &[TimePoint],
     max_val: f64,
+    time_win: ChartTimeWindow,
     color: Rgba,
     palette: &Palette,
 ) {
@@ -83,34 +84,41 @@ pub fn draw_kpi_card(
     cr.line_to(w - 10.0, top_y);
     let _ = cr.stroke();
 
-    // Right-anchored curve (grows smoothly from right to left as real samples arrive!)
+    // Smooth continuous VSync-scrolled curve (grows right-to-left with zero jumps!)
     if samples.len() >= 2 {
-        let pts = build_right_anchored_points(samples, 0.0, top_y + 6.0, w, plot_h - 6.0, max_v, 60);
-        cr.push_group();
+        let rich = build_chart_points(samples, 0.0, top_y + 6.0, w, plot_h - 6.0, max_v, 60, time_win);
+        if rich.len() >= 2 {
+            let pts: Vec<(f64, f64)> = rich.iter().map(|&(x, y, _)| (x, y)).collect();
+            cr.save().ok();
+            cr.rectangle(0.0, top_y, w, bot_y - top_y + 2.0);
+            cr.clip();
+            cr.push_group();
 
-        trace_smooth_curve(cr, &pts);
-        if let (Some(first), Some(last)) = (pts.first(), pts.last()) {
-            cr.line_to(last.0, bot_y);
-            cr.line_to(first.0, bot_y);
-            cr.close_path();
-            let fill = LinearGradient::new(0.0, top_y, 0.0, bot_y);
-            fill.add_color_stop_rgba(0.0, color.r, color.g, color.b, 0.30);
-            fill.add_color_stop_rgba(1.0, color.r, color.g, color.b, 0.0);
-            let _ = cr.set_source(&fill);
-            let _ = cr.fill();
-        }
+            trace_smooth_curve(cr, &pts);
+            if let (Some(first), Some(last)) = (pts.first(), pts.last()) {
+                cr.line_to(last.0, bot_y);
+                cr.line_to(first.0, bot_y);
+                cr.close_path();
+                let fill = LinearGradient::new(0.0, top_y, 0.0, bot_y);
+                fill.add_color_stop_rgba(0.0, color.r, color.g, color.b, 0.30);
+                fill.add_color_stop_rgba(1.0, color.r, color.g, color.b, 0.0);
+                let _ = cr.set_source(&fill);
+                let _ = cr.fill();
+            }
 
-        trace_smooth_curve(cr, &pts);
-        cr.set_source_rgba(color.r, color.g, color.b, 0.95);
-        cr.set_line_width(1.65);
-        let _ = cr.stroke();
+            trace_smooth_curve(cr, &pts);
+            cr.set_source_rgba(color.r, color.g, color.b, 0.95);
+            cr.set_line_width(1.65);
+            let _ = cr.stroke();
 
-        if let Ok(pat) = cr.pop_group() {
-            let _ = cr.set_source(&pat);
-            let mask = LinearGradient::new(w * 0.18, 0.0, w * 0.64, 0.0);
-            mask.add_color_stop_rgba(0.0, 0.0, 0.0, 0.0, 0.0);
-            mask.add_color_stop_rgba(1.0, 0.0, 0.0, 0.0, 1.0);
-            let _ = cr.mask(&mask);
+            if let Ok(pat) = cr.pop_group() {
+                let _ = cr.set_source(&pat);
+                let mask = LinearGradient::new(w * 0.18, 0.0, w * 0.64, 0.0);
+                mask.add_color_stop_rgba(0.0, 0.0, 0.0, 0.0, 0.0);
+                mask.add_color_stop_rgba(1.0, 0.0, 0.0, 0.0, 1.0);
+                let _ = cr.mask(&mask);
+            }
+            cr.restore().ok();
         }
     }
 
@@ -167,6 +175,7 @@ pub fn draw_perf_chart(
     secondary: Option<&[TimePoint]>,
     secondary_label: &str,
     max_val: f64,
+    time_win: ChartTimeWindow,
     color: Rgba,
     secondary_color: Option<Rgba>,
     dashed_secondary: bool,
@@ -227,24 +236,27 @@ pub fn draw_perf_chart(
 
     let max_v = max_val.max(1e-6);
 
-    let primary_pts = if primary.len() >= 2 {
-        let pts = build_right_anchored_points(primary, pad_x, pad_y + 4.0, pw, ph - 4.0, max_v, 60);
-        trace_smooth_curve(cr, &pts);
-        if let (Some(first), Some(last)) = (pts.first(), pts.last()) {
-            cr.line_to(last.0, pad_y + ph);
-            cr.line_to(first.0, pad_y + ph);
-            cr.close_path();
-            let fill = LinearGradient::new(0.0, pad_y, 0.0, pad_y + ph);
-            fill.add_color_stop_rgba(0.0, color.r, color.g, color.b, 0.28);
-            fill.add_color_stop_rgba(1.0, color.r, color.g, color.b, 0.02);
-            let _ = cr.set_source(&fill);
-            let _ = cr.fill();
+    let primary_rich = if primary.len() >= 2 {
+        let rich = build_chart_points(primary, pad_x, pad_y + 4.0, pw, ph - 4.0, max_v, 60, time_win);
+        if rich.len() >= 2 {
+            let pts: Vec<(f64, f64)> = rich.iter().map(|&(x, y, _)| (x, y)).collect();
+            trace_smooth_curve(cr, &pts);
+            if let (Some(first), Some(last)) = (pts.first(), pts.last()) {
+                cr.line_to(last.0, pad_y + ph);
+                cr.line_to(first.0, pad_y + ph);
+                cr.close_path();
+                let fill = LinearGradient::new(0.0, pad_y, 0.0, pad_y + ph);
+                fill.add_color_stop_rgba(0.0, color.r, color.g, color.b, 0.28);
+                fill.add_color_stop_rgba(1.0, color.r, color.g, color.b, 0.02);
+                let _ = cr.set_source(&fill);
+                let _ = cr.fill();
+            }
+            trace_smooth_curve(cr, &pts);
+            cr.set_source_rgba(color.r, color.g, color.b, 1.0);
+            cr.set_line_width(1.75);
+            let _ = cr.stroke();
         }
-        trace_smooth_curve(cr, &pts);
-        cr.set_source_rgba(color.r, color.g, color.b, 1.0);
-        cr.set_line_width(1.75);
-        let _ = cr.stroke();
-        pts
+        rich
     } else {
         Vec::new()
     };
@@ -252,15 +264,18 @@ pub fn draw_perf_chart(
     if let Some(sec) = secondary {
         if sec.len() >= 2 {
             let sc = secondary_color.unwrap_or(color);
-            let pts = build_right_anchored_points(sec, pad_x, pad_y + 4.0, pw, ph - 4.0, max_v, 60);
-            trace_smooth_curve(cr, &pts);
-            cr.set_source_rgba(sc.r, sc.g, sc.b, 0.80);
-            cr.set_line_width(1.3);
-            if dashed_secondary {
-                cr.set_dash(&[4.0, 3.0], 0.0);
+            let rich = build_chart_points(sec, pad_x, pad_y + 4.0, pw, ph - 4.0, max_v, 60, time_win);
+            if rich.len() >= 2 {
+                let pts: Vec<(f64, f64)> = rich.iter().map(|&(x, y, _)| (x, y)).collect();
+                trace_smooth_curve(cr, &pts);
+                cr.set_source_rgba(sc.r, sc.g, sc.b, 0.80);
+                cr.set_line_width(1.3);
+                if dashed_secondary {
+                    cr.set_dash(&[4.0, 3.0], 0.0);
+                }
+                let _ = cr.stroke();
+                cr.set_dash(&[], 0.0);
             }
-            let _ = cr.stroke();
-            cr.set_dash(&[], 0.0);
         }
     }
 
@@ -279,20 +294,22 @@ pub fn draw_perf_chart(
 
     // Interactive Hover Crosshair + Dual-Series Reading Pill + Real Elapsed Timestamp!
     if let Some(hx) = hover_x {
-        if primary_pts.len() >= 2 && hx >= pad_x && hx <= pad_x + pw {
-            // Find nearest plotted point by X
+        if primary_rich.len() >= 2 && hx >= pad_x && hx <= pad_x + pw {
             let mut best_i = 0usize;
             let mut best_dist = f64::INFINITY;
-            for (i, &(px, _)) in primary_pts.iter().enumerate() {
+            for (i, &(px, _, _)) in primary_rich.iter().enumerate() {
                 let d = (px - hx).abs();
                 if d < best_dist {
                     best_dist = d;
                     best_i = i;
                 }
             }
-            let (px, py) = primary_pts[best_i];
-            let pt = primary[best_i];
-            let latest_ts = primary.last().map(|p| p.ts_ms).unwrap_or(pt.ts_ms);
+            let (px, py, pt) = primary_rich[best_i];
+            let latest_ts = time_win
+                .cursor_ms
+                .map(|c| c as i64)
+                .or_else(|| primary.last().map(|p| p.ts_ms))
+                .unwrap_or(pt.ts_ms);
             let secs_ago = ((latest_ts - pt.ts_ms).max(0) as f64 / 1000.0).round() as i64;
 
             cr.set_source_rgba(palette.ink_muted.r, palette.ink_muted.g, palette.ink_muted.b, 0.35);
@@ -315,7 +332,7 @@ pub fn draw_perf_chart(
             };
             let mut pill_txt = fmt_v(pt.val);
             if let Some(sec) = secondary {
-                if let Some(spt) = sec.get(best_i) {
+                if let Some(spt) = sec.iter().min_by_key(|s| (s.ts_ms - pt.ts_ms).abs()) {
                     if !secondary_label.is_empty() {
                         pill_txt.push_str(&format!(" · {secondary_label} {}", fmt_v(spt.val)));
                     }
@@ -356,12 +373,14 @@ pub fn draw_perf_chart(
 }
 
 /// Compact mini sparkline for the Performance left device rail or per-core tiles.
+#[allow(clippy::too_many_arguments)]
 pub fn draw_mini_sparkline(
     cr: &Context,
     w: f64,
     h: f64,
     samples: &[TimePoint],
     max_val: f64,
+    time_win: ChartTimeWindow,
     color: Rgba,
     palette: &Palette,
 ) {
@@ -387,19 +406,22 @@ pub fn draw_mini_sparkline(
     rounded_rect(cr, 1.0, 1.0, w - 2.0, h - 2.0, 3.5);
     cr.clip();
 
-    let pts = build_right_anchored_points(samples, 1.0, 3.0, w - 2.0, h - 4.0, max_val.max(1e-6), 60);
-    trace_smooth_curve(cr, &pts);
-    if let (Some(first), Some(last)) = (pts.first(), pts.last()) {
-        cr.line_to(last.0, h - 1.0);
-        cr.line_to(first.0, h - 1.0);
-        cr.close_path();
-        cr.set_source_rgba(color.r, color.g, color.b, 0.22);
-        let _ = cr.fill();
+    let rich = build_chart_points(samples, 1.0, 3.0, w - 2.0, h - 4.0, max_val.max(1e-6), 60, time_win);
+    if rich.len() >= 2 {
+        let pts: Vec<(f64, f64)> = rich.iter().map(|&(x, y, _)| (x, y)).collect();
+        trace_smooth_curve(cr, &pts);
+        if let (Some(first), Some(last)) = (pts.first(), pts.last()) {
+            cr.line_to(last.0, h - 1.0);
+            cr.line_to(first.0, h - 1.0);
+            cr.close_path();
+            cr.set_source_rgba(color.r, color.g, color.b, 0.22);
+            let _ = cr.fill();
+        }
+        trace_smooth_curve(cr, &pts);
+        cr.set_source_rgba(color.r, color.g, color.b, 0.95);
+        cr.set_line_width(1.3);
+        let _ = cr.stroke();
     }
-    trace_smooth_curve(cr, &pts);
-    cr.set_source_rgba(color.r, color.g, color.b, 0.95);
-    cr.set_line_width(1.3);
-    let _ = cr.stroke();
     cr.restore().ok();
 }
 
@@ -695,9 +717,12 @@ pub fn draw_treemap(
     }
 }
 
-/// Anchors samples to the right edge of the chart using capacity `slots` so newly opened windows
-/// never display fabricated zeros on the left!
-fn build_right_anchored_points(
+/// Maps timestamped samples into chart coordinates.
+/// - In live GUI mode (`time_win.cursor_ms == Some(cursor)`), uses real continuous timestamps so
+///   curves scroll fluidly pixel-by-pixel at 60–144 FPS with smooth right-edge interpolation!
+/// - In static preview mode (`None`), anchors cleanly to right-edge slots without fabricating zeros.
+#[allow(clippy::too_many_arguments)]
+fn build_chart_points(
     samples: &[TimePoint],
     x0: f64,
     y0: f64,
@@ -705,20 +730,81 @@ fn build_right_anchored_points(
     h: f64,
     max_val: f64,
     slots: usize,
-) -> Vec<(f64, f64)> {
+    time_win: ChartTimeWindow,
+) -> Vec<(f64, f64, TimePoint)> {
     let n = samples.len();
-    let denom = slots.max(n).saturating_sub(1).max(1) as f64;
-    let offset = slots.saturating_sub(n);
-    samples
+    if n == 0 {
+        return Vec::new();
+    }
+    let Some(cursor_ms) = time_win.cursor_ms else {
+        let denom = slots.max(n).saturating_sub(1).max(1) as f64;
+        let offset = slots.saturating_sub(n);
+        return samples
+            .iter()
+            .enumerate()
+            .map(|(i, &pt)| {
+                let norm = (pt.val / max_val).clamp(0.0, 1.0);
+                let x = x0 + ((offset + i) as f64 / denom) * w;
+                let y = y0 + h * (1.0 - norm);
+                (x, y, pt)
+            })
+            .collect();
+    };
+
+    let win_ms = time_win.window_ms.max(1000.0);
+    let left_ts = cursor_ms - win_ms;
+    let mut out = Vec::with_capacity(n + 2);
+
+    // Keep one sample just left of the left border so the smooth Bézier curve exits cleanly off-edge
+    let first_visible = samples
         .iter()
-        .enumerate()
-        .map(|(i, pt)| {
-            let norm = (pt.val / max_val).clamp(0.0, 1.0);
-            let x = x0 + ((offset + i) as f64 / denom) * w;
-            let y = y0 + h * (1.0 - norm);
-            (x, y)
-        })
-        .collect()
+        .position(|p| (p.ts_ms as f64) >= left_ts)
+        .unwrap_or(n);
+    let start_idx = first_visible.saturating_sub(1);
+
+    let mut prev_pt: Option<TimePoint> = None;
+    for &pt in &samples[start_idx..] {
+        let t = pt.ts_ms as f64;
+        if t <= cursor_ms {
+            let x = x0 + w * (1.0 - (cursor_ms - t) / win_ms);
+            let y = y0 + h * (1.0 - (pt.val / max_val).clamp(0.0, 1.0));
+            out.push((x, y, pt));
+            prev_pt = Some(pt);
+        } else {
+            // Interpolate the live leading tip right at `cursor_ms` so the right border moves smoothly!
+            if let Some(p_prev) = prev_pt {
+                let dt = (t - p_prev.ts_ms as f64).max(1.0);
+                let frac = ((cursor_ms - p_prev.ts_ms as f64) / dt).clamp(0.0, 1.0);
+                let interp_val = p_prev.val + (pt.val - p_prev.val) * frac;
+                let interp_pt = TimePoint {
+                    ts_ms: cursor_ms.round() as i64,
+                    val: interp_val,
+                };
+                let y = y0 + h * (1.0 - (interp_val / max_val).clamp(0.0, 1.0));
+                out.push((x0 + w, y, interp_pt));
+            }
+            break;
+        }
+    }
+
+    // If cursor is at or slightly past the latest sample (e.g. paused or sample arriving), pin right edge cleanly
+    if let Some(&last_s) = samples.last() {
+        if (last_s.ts_ms as f64) < cursor_ms && !out.is_empty() {
+            let y = y0 + h * (1.0 - (last_s.val / max_val).clamp(0.0, 1.0));
+            if out.last().map(|p| (x0 + w - p.0).abs() > 0.25).unwrap_or(false) {
+                out.push((
+                    x0 + w,
+                    y,
+                    TimePoint {
+                        ts_ms: cursor_ms.round() as i64,
+                        val: last_s.val,
+                    },
+                ));
+            }
+        }
+    }
+
+    out
 }
 
 fn trace_smooth_curve(cr: &Context, pts: &[(f64, f64)]) {

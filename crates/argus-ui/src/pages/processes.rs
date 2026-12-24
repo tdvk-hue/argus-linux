@@ -139,6 +139,7 @@ pub fn build_processes_page(
                 "100%",
                 &hist,
                 100.0,
+                st.chart_time_window(),
                 st.palette.cpu,
                 &st.palette,
             );
@@ -169,6 +170,7 @@ pub fn build_processes_page(
                 &scale,
                 &hist,
                 100.0,
+                st.chart_time_window(),
                 st.palette.mem,
                 &st.palette,
             );
@@ -199,6 +201,7 @@ pub fn build_processes_page(
                 &format_rate_nonzero(ceil),
                 &hist,
                 ceil,
+                st.chart_time_window(),
                 st.palette.disk,
                 &st.palette,
             );
@@ -233,6 +236,7 @@ pub fn build_processes_page(
                 &format_rate_nonzero(ceil),
                 &hist,
                 ceil,
+                st.chart_time_window(),
                 st.palette.net,
                 &st.palette,
             );
@@ -285,6 +289,7 @@ pub fn build_processes_page(
                 "100%",
                 &hist,
                 100.0,
+                st.chart_time_window(),
                 st.palette.gpu,
                 &st.palette,
             );
@@ -2026,7 +2031,16 @@ fn build_process_inspector(
                 .get(&target)
                 .map(points_vec)
                 .unwrap_or_default();
-            draw_mini_sparkline(cr, w as f64, h as f64, &hist, 100.0, st.palette.cpu, &st.palette);
+            draw_mini_sparkline(
+                cr,
+                w as f64,
+                h as f64,
+                &hist,
+                100.0,
+                st.chart_time_window(),
+                st.palette.cpu,
+                &st.palette,
+            );
         });
     }
     container.append(&mini);
@@ -2448,23 +2462,32 @@ fn hw_item(
 ) -> gtk::Box {
     let row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
     row.add_css_class("argus-hw-row");
+    row.set_hexpand(true);
+    row.set_halign(gtk::Align::Fill);
 
-    let ico_box = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    // Fixed-size non-expanding tile locked to left edge so ALL icons align in one straight column!
+    let ico_box = gtk::CenterBox::new();
     ico_box.add_css_class("argus-hw-icon");
     ico_box.add_css_class(bg_class);
-    ico_box.set_size_request(32, 32);
-    ico_box.set_valign(gtk::Align::Center);
-    ico_box.set_halign(gtk::Align::Center);
+    ico_box.set_size_request(34, 34);
+    ico_box.set_hexpand(false);
+    ico_box.set_vexpand(false);
+    ico_box.set_halign(gtk::Align::Start);
+    ico_box.set_valign(gtk::Align::Start);
+    ico_box.set_margin_top(2);
+
     let img = gtk::Image::from_icon_name(icon);
     img.add_css_class(dot_class);
     img.set_pixel_size(16);
+    img.set_hexpand(false);
+    img.set_vexpand(false);
     img.set_halign(gtk::Align::Center);
     img.set_valign(gtk::Align::Center);
-    img.set_hexpand(true);
-    ico_box.append(&img);
+    ico_box.set_center_widget(Some(&img));
 
     let col = gtk::Box::new(gtk::Orientation::Vertical, 1);
     col.set_hexpand(true);
+    col.set_halign(gtk::Align::Fill);
     let l1 = gtk::Label::new(Some(label));
     l1.add_css_class("argus-faint");
     l1.set_xalign(0.0);
@@ -2485,6 +2508,20 @@ fn hw_item(
     row.append(&ico_box);
     row.append(&col);
     row
+}
+
+/// Lightweight 60+ FPS VSync chart redraw for Processes page (zero list/layout churn!).
+pub fn queue_processes_charts(w: &ProcessesWidgets) {
+    if w.vitals_box.is_visible() {
+        w.kpi_cpu.queue_draw();
+        w.kpi_mem.queue_draw();
+        w.kpi_disk.queue_draw();
+        w.kpi_net.queue_draw();
+        w.kpi_gpu.queue_draw();
+    }
+    if let Some(ref live) = *w.live_proc_labels.borrow() {
+        live.mini.queue_draw();
+    }
 }
 
 fn make_kpi_card<F>(

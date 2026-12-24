@@ -12,8 +12,15 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::PathBuf;
+use std::time::Instant;
 
-pub const SPARKLINE_LEN: usize = 60;
+pub const SPARKLINE_LEN: usize = 120;
+
+#[derive(Clone, Copy, Debug)]
+pub struct ChartTimeWindow {
+    pub cursor_ms: Option<f64>,
+    pub window_ms: f64,
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct TimePoint {
@@ -69,7 +76,7 @@ impl Default for UserPrefs {
     fn default() -> Self {
         Self {
             theme_mode: ThemeMode::AutoOmarchy,
-            update_interval_ms: 1000,
+            update_interval_ms: 500,
             fahrenheit: false,
             show_kernel_time: true,
             show_vitals_band: true,
@@ -152,6 +159,9 @@ pub struct AppState {
 
     // Real timestamped live ring buffers (NO fabricated initial zeros!)
     pub snapshot: SystemSnapshot,
+    pub prev_sample_ts_ms: i64,
+    pub last_sample_instant: Instant,
+    pub animate_charts: bool,
     pub cpu_hist: VecDeque<TimePoint>,
     pub cpu_kern_hist: VecDeque<TimePoint>,
     pub core_hist: BTreeMap<usize, VecDeque<TimePoint>>,
@@ -220,6 +230,9 @@ impl AppState {
             perf_hover_x: None,
             history_hover_x: None,
             snapshot: initial.clone(),
+            prev_sample_ts_ms: 0,
+            last_sample_instant: Instant::now(),
+            animate_charts: allow_writes,
             cpu_hist: VecDeque::with_capacity(SPARKLINE_LEN),
             cpu_kern_hist: VecDeque::with_capacity(SPARKLINE_LEN),
             core_hist: BTreeMap::new(),
@@ -354,7 +367,43 @@ impl AppState {
                 argus_core::actions::apply_rules(&self.rules, &snap.processes);
             }
         }
+        if snap.timestamp_ms > self.snapshot.timestamp_ms {
+            self.prev_sample_ts_ms = self.snapshot.timestamp_ms;
+            self.last_sample_instant = Instant::now();
+        }
         self.snapshot = snap;
+    }
+
+    /// Returns the continuous VSync-interpolated chart time window for 60+ FPS smooth scrolling.
+    pub fn chart_time_window(&self) -> ChartTimeWindow {
+        let interval = self.prefs.update_interval_ms.clamp(250, 10_000) as f64;
+        let visible_slots = if interval <= 500.0 { 116.0 } else { 58.0 };
+        let window_ms = visible_slots * interval;
+
+        if !self.animate_charts {
+            return ChartTimeWindow {
+                cursor_ms: None,
+                window_ms,
+            };
+        }
+        let latest = self.snapshot.timestamp_ms as f64;
+        if self.paused
+            || self.prev_sample_ts_ms <= 0
+            || self.prev_sample_ts_ms >= self.snapshot.timestamp_ms
+        {
+            return ChartTimeWindow {
+                cursor_ms: Some(latest),
+                window_ms,
+            };
+        }
+        let prev = self.prev_sample_ts_ms as f64;
+        let span = (latest - prev).clamp(120.0, 10_000.0);
+        let elapsed_ms = self.last_sample_instant.elapsed().as_secs_f64() * 1000.0;
+        let t = (elapsed_ms / span).clamp(0.0, 1.0);
+        ChartTimeWindow {
+            cursor_ms: Some(prev + span * t),
+            window_ms,
+        }
     }
 
     pub fn toggle_favorite(&mut self, key: &str) {
