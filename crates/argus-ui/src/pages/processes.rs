@@ -45,9 +45,16 @@ struct LiveProcInspectorLabels {
     prio_lbl: gtk::Label,
 }
 
-#[derive(Clone)]
 struct RowHolder {
-    row: ProcessRow,
+    row: RefCell<ProcessRow>,
+}
+
+/// Tracks a currently visible realized ListView row widget so live telemetry updates
+/// can refresh numbers & selection IN PLACE without destroying the ListStore via `splice()`!
+struct BoundSlot {
+    root_weak: glib::WeakRef<gtk::Box>,
+    widgets: Rc<RowViewWidgets>,
+    holder_pos: u32,
 }
 
 /// Holds ONLY non-cyclic widget handles (`root` is owned by the ListItem, NOT stored strongly here!).
@@ -87,7 +94,9 @@ pub struct ProcessesWidgets {
     pub total_gpu_lbl: gtk::Label,
     pub col_buttons: Vec<(SortColumn, &'static str, gtk::Button)>,
     pub list_scroll: gtk::ScrolledWindow,
+    pub list_view: gtk::ListView,
     pub list_store: gio::ListStore,
+    bound_slots: Rc<RefCell<HashMap<usize, BoundSlot>>>,
     pub treemap_wrap: gtk::Box,
     pub treemap_area: gtk::DrawingArea,
     pub inspector_scroll: gtk::ScrolledWindow,
@@ -405,6 +414,7 @@ pub fn build_processes_page(
     let list_store = gio::ListStore::new::<glib::BoxedAnyObject>();
     let selection = gtk::NoSelection::new(Some(list_store.clone()));
     let factory = gtk::SignalListItemFactory::new();
+    let bound_slots: Rc<RefCell<HashMap<usize, BoundSlot>>> = Rc::new(RefCell::new(HashMap::new()));
 
     {
         let st_c = state.clone();
@@ -423,6 +433,7 @@ pub fn build_processes_page(
 
     {
         let st_c = state.clone();
+        let slots_c = bound_slots.clone();
         factory.connect_bind(move |_, list_item| {
             let Some(item) = list_item.downcast_ref::<gtk::ListItem>() else {
                 return;
@@ -440,31 +451,47 @@ pub fn build_processes_page(
             };
             let Some(w) = widgets_opt else { return };
             let holder = obj.borrow::<RowHolder>();
+            let row_snap = holder.row.borrow().clone();
             let st = st_c.borrow();
-            bind_row_widgets(&child, &w, &holder.row, st.selected_proc, &st.selected_procs);
+            bind_row_widgets(&child, &w, &row_snap, st.selected_proc, &st.selected_procs);
+            let key = child.as_ptr() as usize;
+            slots_c.borrow_mut().insert(
+                key,
+                BoundSlot {
+                    root_weak: child.downgrade(),
+                    widgets: w,
+                    holder_pos: item.position(),
+                },
+            );
         });
     }
 
     // Cleanly release bound row state on unbind & teardown (prevents GTK memory retention!)
-    factory.connect_unbind(|_, list_item| {
-        let Some(item) = list_item.downcast_ref::<gtk::ListItem>() else {
-            return;
-        };
-        if let Some(child) = item.child() {
-            let widgets_opt: Option<Rc<RowViewWidgets>> = unsafe {
-                child
-                    .data::<Rc<RowViewWidgets>>("argus-row-widgets")
-                    .map(|p| p.as_ref().clone())
+    {
+        let slots_c = bound_slots.clone();
+        factory.connect_unbind(move |_, list_item| {
+            let Some(item) = list_item.downcast_ref::<gtk::ListItem>() else {
+                return;
             };
-            if let Some(w) = widgets_opt {
-                *w.bound_row.borrow_mut() = None;
+            if let Some(child) = item.child() {
+                slots_c.borrow_mut().remove(&(child.as_ptr() as usize));
+                let widgets_opt: Option<Rc<RowViewWidgets>> = unsafe {
+                    child
+                        .data::<Rc<RowViewWidgets>>("argus-row-widgets")
+                        .map(|p| p.as_ref().clone())
+                };
+                if let Some(w) = widgets_opt {
+                    *w.bound_row.borrow_mut() = None;
+                }
             }
-        }
-    });
+        });
+    }
 
     let list_view = gtk::ListView::new(Some(selection), Some(factory));
     list_view.add_css_class("argus-listview");
     list_view.set_single_click_activate(false);
+    list_view.set_can_focus(false);
+    list_view.set_tab_behavior(gtk::ListTabBehavior::Item);
 
     let list_scroll = gtk::ScrolledWindow::builder()
         .hscrollbar_policy(gtk::PolicyType::Never)
@@ -652,7 +679,9 @@ pub fn build_processes_page(
         total_gpu_lbl,
         col_buttons,
         list_scroll,
+        list_view,
         list_store,
+        bound_slots,
         treemap_wrap,
         treemap_area,
         inspector_scroll,
@@ -769,14 +798,24 @@ fn build_reusable_row_widgets(
         });
     }
 
-    // Left-click: select / Ctrl+Click multi-select / AppGroup expands on double-click
+    // Left-click: select cleanly (never deselect on click #1 so double-click & arrow keys feel rock-solid!),
+    // Ctrl+Click multi-select, double-click expands/collapses AppGroup, and clear focus from Search entry!
     {
         let click = gtk::GestureClick::new();
         click.set_button(1);
         let br = bound_row.clone();
         let st_c = state.clone();
         let ref_c = on_refresh.clone();
+        let root_w = root.downgrade();
         click.connect_pressed(move |gesture, n_press, _, _| {
+            if let Some(win) = root_w
+                .upgrade()
+                .and_then(|r| r.root())
+                .and_downcast::<gtk::Window>()
+            {
+                // Move keyboard focus out of the Search box so Up/Down/Delete/Space immediately work!
+                gtk::prelude::GtkWindowExt::set_focus(&win, gtk::Widget::NONE);
+            }
             let row_opt = br.borrow().clone();
             let Some(row) = row_opt else { return };
             let mods = gesture.current_event_state();
@@ -796,14 +835,14 @@ fn build_reusable_row_widgets(
                         if !st.expanded_groups.remove(&key) {
                             st.expanded_groups.insert(key);
                         }
+                        st.selected_proc = Some(lead_proc);
+                        st.selected_procs.clear();
+                        st.selected_procs.insert(lead_proc);
                     } else if ctrl {
                         if !st.selected_procs.remove(&lead_proc) {
                             st.selected_procs.insert(lead_proc);
                         }
                         st.selected_proc = st.selected_procs.iter().next().copied();
-                    } else if st.selected_proc == Some(lead_proc) && st.selected_procs.len() <= 1 {
-                        st.selected_proc = None;
-                        st.selected_procs.clear();
                     } else {
                         st.selected_proc = Some(lead_proc);
                         st.selected_procs.clear();
@@ -817,9 +856,6 @@ fn build_reusable_row_widgets(
                             st.selected_procs.insert(id);
                         }
                         st.selected_proc = st.selected_procs.iter().next().copied();
-                    } else if st.selected_proc == Some(id) && st.selected_procs.len() <= 1 {
-                        st.selected_proc = None;
-                        st.selected_procs.clear();
                     } else {
                         st.selected_proc = Some(id);
                         st.selected_procs.clear();
@@ -1527,7 +1563,7 @@ pub fn refresh_processes_page(
     state: Rc<RefCell<AppState>>,
     on_refresh: Rc<dyn Fn()>,
 ) {
-    let rows_to_bind: Option<Vec<ProcessRow>> = {
+    let rows_to_bind: Option<(Vec<ProcessRow>, bool)> = {
         let st = state.borrow();
         w.vitals_box.set_visible(st.prefs.show_vitals_band);
         w.inspector_scroll.set_visible(st.prefs.show_inspector);
@@ -1590,16 +1626,22 @@ pub fn refresh_processes_page(
                 st.proc_prev_order.clear();
             }
 
-            // Reorder calmly every 2.0s (and NEVER while the pointer hovers over the list!)
-            // unless the user explicitly changed sort/search/filter/mode.
-            let cooldown_active = !user_changed_sort
+            // Pin row order whenever:
+            // 1. Any row is highlighted/selected (your blue row NEVER jumps up/down!), OR
+            // 2. The mouse pointer is hovering over the process list, OR
+            // 3. Inside the calm 2-second reorder cooldown
+            // (Clicking a column header, searching, or switching modes reorders immediately!)
+            let has_selection = st.selected_proc.is_some() || !st.selected_procs.is_empty();
+            let freeze_order = !user_changed_sort
                 && !st.proc_prev_order.is_empty()
-                && (st.proc_list_hovered
+                && (has_selection
+                    || st.proc_list_hovered
                     || st.proc_last_reorder.elapsed() < std::time::Duration::from_secs(2));
 
+            let view_mode = st.proc_view_mode;
             let built = {
                 let opts = RowBuildOptions {
-                    mode: st.proc_view_mode,
+                    mode: view_mode,
                     sort_col: st.sort_col,
                     sort_desc: st.sort_desc,
                     query: &st.search_query,
@@ -1615,33 +1657,86 @@ pub fn refresh_processes_page(
                         smoothed_disk_write: &st.smooth_disk_write,
                         smoothed_gpu: &st.smooth_gpu,
                         prev_order: &st.proc_prev_order,
-                        freeze_order: cooldown_active,
+                        freeze_order,
                     }),
                 };
                 build_process_rows(&st.snapshot.processes, &opts)
             };
 
-            if !cooldown_active {
+            let new_keys: Vec<String> = built
+                .iter()
+                .map(|r| row_stable_key(r, view_mode))
+                .collect();
+            let keys_unchanged = new_keys == st.displayed_row_keys
+                && w.list_store.n_items() as usize == built.len();
+
+            if !freeze_order {
                 st.proc_prev_order.clear();
-                for (idx, row) in built.iter().enumerate() {
-                    st.proc_prev_order.insert(row_stable_key(row), idx);
+                for (idx, k) in new_keys.iter().enumerate() {
+                    st.proc_prev_order.insert(k.clone(), idx);
                 }
                 st.proc_last_reorder = std::time::Instant::now();
+            } else {
+                // Keep newly appended rows registered in prev_order so subsequent frozen ticks stay pinned
+                for (idx, k) in new_keys.iter().enumerate() {
+                    st.proc_prev_order.entry(k.clone()).or_insert(idx);
+                }
             }
-            Some(built)
+            st.displayed_rows = built.clone();
+            st.displayed_row_keys = new_keys;
+            Some((built, keys_unchanged))
         }
     };
 
-    if let Some(rows) = rows_to_bind {
-        let objs: Vec<glib::BoxedAnyObject> = rows
-            .into_iter()
-            .map(|row| glib::BoxedAnyObject::new(RowHolder { row }))
-            .collect();
-        let n_prev = w.list_store.n_items();
-        w.list_store.splice(0, n_prev, &objs);
+    if let Some((rows, keys_unchanged)) = rows_to_bind {
+        if keys_unchanged {
+            // IN-PLACE UPDATE: zero ListStore splice, zero GTK focus reset, zero hover flicker!
+            for (idx, row) in rows.iter().enumerate() {
+                if let Some(obj) = w
+                    .list_store
+                    .item(idx as u32)
+                    .and_downcast::<glib::BoxedAnyObject>()
+                {
+                    let holder = obj.borrow::<RowHolder>();
+                    *holder.row.borrow_mut() = row.clone();
+                }
+            }
+            let (sel_one, sel_many) = {
+                let st = state.borrow();
+                (st.selected_proc, st.selected_procs.clone())
+            };
+            w.bound_slots.borrow_mut().retain(|_, slot| {
+                let Some(root_box) = slot.root_weak.upgrade() else {
+                    return false;
+                };
+                if let Some(row) = rows.get(slot.holder_pos as usize) {
+                    bind_row_widgets(&root_box, &slot.widgets, row, sel_one, &sel_many);
+                }
+                true
+            });
+        } else {
+            let objs: Vec<glib::BoxedAnyObject> = rows
+                .into_iter()
+                .map(|row| {
+                    glib::BoxedAnyObject::new(RowHolder {
+                        row: RefCell::new(row),
+                    })
+                })
+                .collect();
+            let n_prev = w.list_store.n_items();
+            w.list_store.splice(0, n_prev, &objs);
+        }
     }
 
     refresh_inspector_in_place(w, state, on_refresh);
+}
+
+/// Smoothly scrolls the process `ListView` to keep `idx` visible (used by Up/Down/PageUp/PageDown).
+pub fn scroll_process_row_into_view(w: &ProcessesWidgets, idx: u32) {
+    if idx < w.list_store.n_items() {
+        w.list_view
+            .scroll_to(idx, gtk::ListScrollFlags::NONE, None);
+    }
 }
 
 fn refresh_inspector_in_place(

@@ -85,12 +85,85 @@ pub struct RowBuildOptions<'a> {
 }
 
 /// Stable identity key for a displayed process row, used for sticky anti-jitter ordering.
-pub fn row_stable_key(row: &ProcessRow) -> String {
+/// In `Apps` mode, top-level 1-process rows share the same `grp:` key as multi-process groups so
+/// an app spawning or closing a helper process never changes identity or jumps!
+pub fn row_stable_key(row: &ProcessRow, mode: ProcessViewMode) -> String {
     match row {
         ProcessRow::SectionHeader { category, .. } => format!("sec:{category:?}"),
         ProcessRow::AppGroup { key, .. } => format!("grp:{key}"),
-        ProcessRow::Process { info, .. } => format!("proc:{}:{}", info.pid, info.start_time_ticks),
+        ProcessRow::Process { info, depth, .. } => {
+            if mode == ProcessViewMode::Apps && *depth == 0 {
+                format!("grp:{:?}:{}", info.category, info.app_group.to_lowercase())
+            } else {
+                format!("proc:{}:{}", info.pid, info.start_time_ticks)
+            }
+        }
     }
+}
+
+/// Returns the primary `ProcId` represented by a selectable row (`None` for section headers).
+pub fn row_select_id(row: &ProcessRow) -> Option<ProcId> {
+    match row {
+        ProcessRow::SectionHeader { .. } => None,
+        ProcessRow::AppGroup { lead_proc, .. } => Some(*lead_proc),
+        ProcessRow::Process { info, .. } => Some(info.proc_id()),
+    }
+}
+
+/// Finds the displayed row index matching `target` (checking `lead_proc` and `member_ids` on groups).
+pub fn find_selected_row_index(rows: &[ProcessRow], target: ProcId) -> Option<usize> {
+    // Prefer exact primary match first (important when an AppGroup is expanded and a child is selected!)
+    if let Some(idx) = rows.iter().position(|r| match r {
+        ProcessRow::Process { info, .. } => info.proc_id() == target,
+        ProcessRow::AppGroup { lead_proc, expanded, .. } if !*expanded => *lead_proc == target,
+        _ => false,
+    }) {
+        return Some(idx);
+    }
+    rows.iter().position(|r| match r {
+        ProcessRow::AppGroup {
+            lead_proc,
+            member_ids,
+            ..
+        } => *lead_proc == target || member_ids.contains(&target),
+        ProcessRow::Process { info, .. } => info.proc_id() == target,
+        ProcessRow::SectionHeader { .. } => false,
+    })
+}
+
+/// Moves selection up (`delta < 0`) or down (`delta > 0`) starting strictly from `current`,
+/// skipping section headers and clamping cleanly to the first/last selectable row.
+pub fn step_selection(
+    rows: &[ProcessRow],
+    current: Option<ProcId>,
+    delta: isize,
+) -> Option<(usize, ProcId)> {
+    let selectable: Vec<(usize, ProcId)> = rows
+        .iter()
+        .enumerate()
+        .filter_map(|(i, r)| row_select_id(r).map(|id| (i, id)))
+        .collect();
+    if selectable.is_empty() {
+        return None;
+    }
+    let cur_pos = current
+        .and_then(|id| find_selected_row_index(rows, id))
+        .and_then(|row_idx| selectable.iter().position(|(i, _)| *i == row_idx));
+
+    let next_pos = match cur_pos {
+        Some(pos) => {
+            let target = pos as isize + delta;
+            target.clamp(0, (selectable.len() - 1) as isize) as usize
+        }
+        None => {
+            if delta < 0 {
+                selectable.len() - 1
+            } else {
+                0
+            }
+        }
+    };
+    Some(selectable[next_pos])
 }
 
 pub fn build_process_rows(procs: &[ProcessInfo], opts: &RowBuildOptions<'_>) -> Vec<ProcessRow> {
@@ -429,12 +502,8 @@ fn proc_key(p: &ProcessInfo) -> String {
     format!("proc:{}:{}", p.pid, p.start_time_ticks)
 }
 
-fn group_row_key(gkey: &str, members: &[&ProcessInfo]) -> String {
-    if members.len() == 1 {
-        proc_key(members[0])
-    } else {
-        format!("grp:{gkey}")
-    }
+fn group_row_key(gkey: &str, _members: &[&ProcessInfo]) -> String {
+    format!("grp:{gkey}")
 }
 
 fn effective_proc_metric(p: &ProcessInfo, col: SortColumn, stab: Option<&SortStability<'_>>) -> f64 {

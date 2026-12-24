@@ -9,7 +9,8 @@ use crate::pages::performance::{
     build_performance_page, queue_performance_charts, refresh_performance_page,
 };
 use crate::pages::processes::{
-    build_processes_page, queue_processes_charts, refresh_processes_page, show_confirm_dialog,
+    build_processes_page, queue_processes_charts, refresh_processes_page,
+    scroll_process_row_into_view, show_confirm_dialog,
 };
 use crate::pages::services::{build_services_page, refresh_services_page};
 use crate::pages::settings::{build_settings_page, refresh_settings_page};
@@ -21,7 +22,7 @@ use argus_core::omarchy::{load_omarchy_colors, omarchy_theme_fingerprint};
 use argus_core::types::SystemSnapshot;
 use argus_core::TelemetryEngine;
 use argus_view_logic::format::{format_bytes, format_count, format_uptime};
-use argus_view_logic::rows::ProcessViewMode;
+use argus_view_logic::rows::{find_selected_row_index, step_selection, ProcessRow, ProcessViewMode};
 use gtk::prelude::*;
 use gtk::{gdk, gio, glib};
 use std::cell::RefCell;
@@ -681,13 +682,15 @@ pub fn build_argus_window(
     *refresh_slot.borrow_mut() = Some(refresh_fn.clone());
     *nav_slot.borrow_mut() = Some(navigate_fn.clone());
 
-    // === 5. GLOBAL KEYBOARD SHORTCUTS ===
+    // === 5. GLOBAL KEYBOARD SHORTCUTS (Capture phase so Up/Down/Left/Right work cleanly on the blue selection!) ===
     let key_ctrl = gtk::EventControllerKey::new();
+    key_ctrl.set_propagation_phase(gtk::PropagationPhase::Capture);
     {
         let st_c = state.clone();
         let nav_c = navigate_fn.clone();
         let ref_c = refresh_fn.clone();
         let search_c = search_entry.clone();
+        let proc_p_key = proc_page.clone();
         let win_w = window.downgrade();
         key_ctrl.connect_key_pressed(move |_, key, _, mods| {
             let ctrl = mods.contains(gdk::ModifierType::CONTROL_MASK);
@@ -753,6 +756,115 @@ pub fn build_argus_window(
                 drop(st);
                 ref_c();
                 return glib::Propagation::Stop;
+            }
+
+            // Pressing Down or Return inside Search on Processes jumps straight into the filtered list!
+            if editing_text
+                && st_c.borrow().active_page == PageId::Processes
+                && (key == gdk::Key::Down || key == gdk::Key::Return || key == gdk::Key::KP_Enter)
+                && search_c.has_focus()
+            {
+                if let Some(win) = win_w.upgrade() {
+                    gtk::prelude::GtkWindowExt::set_focus(&win, gtk::Widget::NONE);
+                }
+                let hit = {
+                    let mut st = st_c.borrow_mut();
+                    let next = step_selection(&st.displayed_rows, st.selected_proc, 1);
+                    if let Some((idx, id)) = next {
+                        st.selected_proc = Some(id);
+                        st.selected_procs.clear();
+                        st.selected_procs.insert(id);
+                        Some(idx)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(idx) = hit {
+                    ref_c();
+                    scroll_process_row_into_view(&proc_p_key, idx as u32);
+                }
+                return glib::Propagation::Stop;
+            }
+
+            // Full arrow-key navigation starting strictly from the blue highlighted row on Processes!
+            if !editing_text && st_c.borrow().active_page == PageId::Processes {
+                let nav_delta: Option<isize> = match key {
+                    gdk::Key::Down => Some(1),
+                    gdk::Key::Up => Some(-1),
+                    gdk::Key::Page_Down => Some(12),
+                    gdk::Key::Page_Up => Some(-12),
+                    gdk::Key::Home => Some(isize::MIN / 2),
+                    gdk::Key::End => Some(isize::MAX / 2),
+                    _ => None,
+                };
+                if let Some(delta) = nav_delta {
+                    let target_hit = {
+                        let mut st = st_c.borrow_mut();
+                        let next = if delta == isize::MIN / 2 {
+                            step_selection(&st.displayed_rows, None, 1)
+                        } else if delta == isize::MAX / 2 {
+                            step_selection(&st.displayed_rows, None, -1)
+                        } else {
+                            step_selection(&st.displayed_rows, st.selected_proc, delta)
+                        };
+                        if let Some((row_idx, id)) = next {
+                            st.selected_proc = Some(id);
+                            if shift {
+                                st.selected_procs.insert(id);
+                            } else {
+                                st.selected_procs.clear();
+                                st.selected_procs.insert(id);
+                            }
+                            Some(row_idx)
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(row_idx) = target_hit {
+                        ref_c();
+                        scroll_process_row_into_view(&proc_p_key, row_idx as u32);
+                    }
+                    return glib::Propagation::Stop;
+                }
+
+                // Right / Left arrows expand or collapse the currently highlighted AppGroup / Tree row!
+                if key == gdk::Key::Right || key == gdk::Key::Left {
+                    let expand_want = key == gdk::Key::Right;
+                    let changed = {
+                        let mut st = st_c.borrow_mut();
+                        if let Some(sel) = st.selected_proc {
+                            if let Some(idx) = find_selected_row_index(&st.displayed_rows, sel) {
+                                match st.displayed_rows.get(idx).cloned() {
+                                    Some(ProcessRow::AppGroup { key: gkey, .. }) => {
+                                        if expand_want {
+                                            st.expanded_groups.insert(gkey)
+                                        } else {
+                                            st.expanded_groups.remove(&gkey)
+                                        }
+                                    }
+                                    Some(ProcessRow::Process {
+                                        info, has_children: true, ..
+                                    }) => {
+                                        if expand_want {
+                                            st.collapsed_tree_pids.remove(&info.pid)
+                                        } else {
+                                            st.collapsed_tree_pids.insert(info.pid)
+                                        }
+                                    }
+                                    _ => false,
+                                }
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        }
+                    };
+                    if changed {
+                        ref_c();
+                    }
+                    return glib::Propagation::Stop;
+                }
             }
 
             // Delete / Shift+Delete ONLY operates when on the Processes page and not editing text!

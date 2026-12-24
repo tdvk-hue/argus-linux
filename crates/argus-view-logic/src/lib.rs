@@ -206,14 +206,14 @@ mod tests {
             has_children: false,
             expanded: false,
             is_favorite: false,
-        }), 1);
+        }, ProcessViewMode::List), 1);
         prev2.insert(row_stable_key(&ProcessRow::Process {
             info: b.clone(),
             depth: 0,
             has_children: false,
             expanded: false,
             is_favorite: false,
-        }), 2);
+        }, ProcessViewMode::List), 2);
 
         let rows2 = build_process_rows(
             &[a.clone(), b.clone()],
@@ -243,7 +243,7 @@ mod tests {
         // 3. Once Beta clearly surges ahead (55% >= 45% * 1.15), it cleanly overtakes Alpha!
         scpu.insert(b.proc_id(), 55.0);
         let rows3 = build_process_rows(
-            &[a, b],
+            &[a.clone(), b.clone()],
             &RowBuildOptions {
                 mode: ProcessViewMode::List,
                 sort_col: SortColumn::Cpu,
@@ -266,5 +266,68 @@ mod tests {
             },
         );
         assert_eq!(match &rows3[0] { ProcessRow::Process { info, .. } => info.pid, _ => -1 }, 40);
+
+        // 4. When freeze_order is true (row highlighted blue), Alpha stays pinned at row 0 even if Beta hits 99%!
+        scpu.insert(b.proc_id(), 99.0);
+        let rows_frozen = build_process_rows(
+            &[a.clone(), b.clone()],
+            &RowBuildOptions {
+                mode: ProcessViewMode::List,
+                sort_col: SortColumn::Cpu,
+                sort_desc: true,
+                query: "",
+                hide_system: false,
+                only_favorites: false,
+                favorites: &empty_fav,
+                collapsed_sections: &empty_sec,
+                expanded_groups: &empty_grp,
+                collapsed_tree_pids: &empty_tree,
+                stability: Some(SortStability {
+                    smoothed_cpu: &scpu,
+                    smoothed_disk_read: &empty_f64,
+                    smoothed_disk_write: &empty_f64,
+                    smoothed_gpu: &empty_f64,
+                    prev_order: &prev2,
+                    freeze_order: true,
+                }),
+            },
+        );
+        assert_eq!(match &rows_frozen[0] { ProcessRow::Process { info, .. } => info.pid, _ => -1 }, 30);
+
+        // 5. Arrow key step_selection starts strictly from the currently selected row and skips section headers!
+        let c = make(50, "Gamma", 5.0, 200);
+        let rows_with_headers = vec![
+            ProcessRow::SectionHeader {
+                category: ProcessCategory::App,
+                title: "Apps".into(),
+                count: 2,
+                expanded: true,
+                cpu_pct: 50.0,
+                mem_bytes: 800,
+                disk_read_bps: 0.0,
+                disk_write_bps: 0.0,
+                gpu_pct: 0.0,
+            },
+            ProcessRow::Process { info: a.clone(), depth: 0, has_children: false, expanded: false, is_favorite: false },
+            ProcessRow::Process { info: b.clone(), depth: 0, has_children: false, expanded: false, is_favorite: false },
+            ProcessRow::SectionHeader {
+                category: ProcessCategory::Background,
+                title: "Background".into(),
+                count: 1,
+                expanded: true,
+                cpu_pct: 5.0,
+                mem_bytes: 200,
+                disk_read_bps: 0.0,
+                disk_write_bps: 0.0,
+                gpu_pct: 0.0,
+            },
+            ProcessRow::Process { info: c.clone(), depth: 0, has_children: false, expanded: false, is_favorite: false },
+        ];
+        // Down from Beta (index 2) skips Background header (index 3) and lands on Gamma (index 4)!
+        assert_eq!(rows::step_selection(&rows_with_headers, Some(b.proc_id()), 1), Some((4, c.proc_id())));
+        // Up from Beta (index 2) lands on Alpha (index 1)!
+        assert_eq!(rows::step_selection(&rows_with_headers, Some(b.proc_id()), -1), Some((1, a.proc_id())));
+        // Up from Alpha (index 1) stays clamped on Alpha (index 1), never jumping to header!
+        assert_eq!(rows::step_selection(&rows_with_headers, Some(a.proc_id()), -1), Some((1, a.proc_id())));
     }
 }

@@ -974,16 +974,20 @@ scrollbar slider {{
 listview.argus-listview {{
     background: transparent;
     color: {ink};
+    outline: none;
 }}
 
-listview.argus-listview > row {{
+listview.argus-listview > row,
+listview.argus-listview > row:hover,
+listview.argus-listview > row:focus,
+listview.argus-listview > row:focus-visible,
+listview.argus-listview > row:selected {{
     padding: 0;
     margin: 0;
     background: transparent;
-}}
-
-listview.argus-listview > row:hover {{
-    background: transparent;
+    background-color: transparent;
+    outline: none;
+    box-shadow: none;
 }}
 
 popover.argus-popover > contents {{

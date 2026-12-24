@@ -6,7 +6,7 @@ use argus_core::types::{
     ConnectionInfo, FileLockHit, HistoryRecord, ProcId, ProcessCategory, ProcessRule,
     SensorCategory, ServiceInfo, StartupItem, SystemSnapshot,
 };
-use argus_view_logic::rows::{ProcessViewMode, SortColumn};
+use argus_view_logic::rows::{ProcessRow, ProcessViewMode, SortColumn};
 use argus_view_logic::treemap::TreemapRect;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -160,6 +160,8 @@ pub struct AppState {
     pub proc_last_reorder: Instant,
     pub proc_list_hovered: bool,
     pub proc_sort_sig: (ProcessViewMode, SortColumn, bool, String, bool, bool),
+    pub displayed_rows: Vec<ProcessRow>,
+    pub displayed_row_keys: Vec<String>,
 
     // Performance state
     pub perf_device: PerfDevice,
@@ -250,6 +252,8 @@ impl AppState {
                 false,
                 false,
             ),
+            displayed_rows: Vec::new(),
+            displayed_row_keys: Vec::new(),
             perf_device: PerfDevice::Cpu,
             cpu_per_core_view: true,
             perf_hover_x: None,
