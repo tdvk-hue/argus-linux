@@ -53,8 +53,8 @@ struct RowHolder {
 /// can refresh numbers & selection IN PLACE without destroying the ListStore via `splice()`!
 struct BoundSlot {
     root_weak: glib::WeakRef<gtk::Box>,
+    item_weak: glib::WeakRef<gtk::ListItem>,
     widgets: Rc<RowViewWidgets>,
-    holder_pos: u32,
 }
 
 /// Holds ONLY non-cyclic widget handles (`root` is owned by the ListItem, NOT stored strongly here!).
@@ -459,8 +459,8 @@ pub fn build_processes_page(
                 key,
                 BoundSlot {
                     root_weak: child.downgrade(),
+                    item_weak: item.downgrade(),
                     widgets: w,
-                    holder_pos: item.position(),
                 },
             );
         });
@@ -1563,7 +1563,7 @@ pub fn refresh_processes_page(
     state: Rc<RefCell<AppState>>,
     on_refresh: Rc<dyn Fn()>,
 ) {
-    let rows_to_bind: Option<(Vec<ProcessRow>, bool)> = {
+    let rows_to_bind: Option<(Vec<ProcessRow>, Vec<String>, Vec<String>)> = {
         let st = state.borrow();
         w.vitals_box.set_visible(st.prefs.show_vitals_band);
         w.inspector_scroll.set_visible(st.prefs.show_inspector);
@@ -1667,8 +1667,7 @@ pub fn refresh_processes_page(
                 .iter()
                 .map(|r| row_stable_key(r, view_mode))
                 .collect();
-            let keys_unchanged = new_keys == st.displayed_row_keys
-                && w.list_store.n_items() as usize == built.len();
+            let old_keys = st.displayed_row_keys.clone();
 
             if !freeze_order {
                 st.proc_prev_order.clear();
@@ -1683,59 +1682,165 @@ pub fn refresh_processes_page(
                 }
             }
             st.displayed_rows = built.clone();
-            st.displayed_row_keys = new_keys;
-            Some((built, keys_unchanged))
+            st.displayed_row_keys = new_keys.clone();
+            Some((built, old_keys, new_keys))
         }
     };
 
-    if let Some((rows, keys_unchanged)) = rows_to_bind {
-        if keys_unchanged {
-            // IN-PLACE UPDATE: zero ListStore splice, zero GTK focus reset, zero hover flicker!
-            for (idx, row) in rows.iter().enumerate() {
-                if let Some(obj) = w
-                    .list_store
-                    .item(idx as u32)
-                    .and_downcast::<glib::BoxedAnyObject>()
-                {
-                    let holder = obj.borrow::<RowHolder>();
-                    *holder.row.borrow_mut() = row.clone();
-                }
+    if let Some((rows, old_keys, new_keys)) = rows_to_bind {
+        let store_len = w.list_store.n_items() as usize;
+        if old_keys.len() == store_len {
+            // Minimal prefix/suffix diff: NEVER wipe the whole ListStore when a background process
+            // spawns or exits elsewhere in the list — keeps scroll position & blue highlight rock-steady!
+            let mut prefix = 0usize;
+            let min_len = old_keys.len().min(new_keys.len());
+            while prefix < min_len && old_keys[prefix] == new_keys[prefix] {
+                prefix += 1;
             }
-            let (sel_one, sel_many) = {
-                let st = state.borrow();
-                (st.selected_proc, st.selected_procs.clone())
-            };
-            w.bound_slots.borrow_mut().retain(|_, slot| {
-                let Some(root_box) = slot.root_weak.upgrade() else {
-                    return false;
-                };
-                if let Some(row) = rows.get(slot.holder_pos as usize) {
-                    bind_row_widgets(&root_box, &slot.widgets, row, sel_one, &sel_many);
-                }
-                true
-            });
+            let mut suffix = 0usize;
+            while suffix < (min_len - prefix)
+                && old_keys[old_keys.len() - 1 - suffix] == new_keys[new_keys.len() - 1 - suffix]
+            {
+                suffix += 1;
+            }
+
+            // 1. Update unchanged prefix rows IN PLACE
+            for idx in 0..prefix {
+                update_store_row_in_place(&w.list_store, idx as u32, &rows[idx]);
+            }
+            // 2. Update unchanged suffix rows IN PLACE (still at their old positions before middle splice)
+            for s in 0..suffix {
+                let old_idx = old_keys.len() - 1 - s;
+                let new_idx = new_keys.len() - 1 - s;
+                update_store_row_in_place(&w.list_store, old_idx as u32, &rows[new_idx]);
+            }
+            // 3. Splice ONLY the minimal changed middle slice (0 items when keys are identical!)
+            let old_mid = old_keys.len() - prefix - suffix;
+            let new_mid_end = new_keys.len() - suffix;
+            if old_mid > 0 || new_mid_end > prefix {
+                let mid_objs: Vec<glib::BoxedAnyObject> = rows[prefix..new_mid_end]
+                    .iter()
+                    .map(|row| {
+                        glib::BoxedAnyObject::new(RowHolder {
+                            row: RefCell::new(row.clone()),
+                        })
+                    })
+                    .collect();
+                w.list_store
+                    .splice(prefix as u32, old_mid as u32, &mid_objs);
+            }
         } else {
             let objs: Vec<glib::BoxedAnyObject> = rows
-                .into_iter()
+                .iter()
                 .map(|row| {
                     glib::BoxedAnyObject::new(RowHolder {
-                        row: RefCell::new(row),
+                        row: RefCell::new(row.clone()),
                     })
                 })
                 .collect();
-            let n_prev = w.list_store.n_items();
-            w.list_store.splice(0, n_prev, &objs);
+            w.list_store.splice(0, store_len as u32, &objs);
         }
+
+        // Refresh all currently visible realized row widgets in place (numbers + blue selection!)
+        let (sel_one, sel_many) = {
+            let st = state.borrow();
+            (st.selected_proc, st.selected_procs.clone())
+        };
+        w.bound_slots.borrow_mut().retain(|_, slot| {
+            let (Some(root_box), Some(item)) = (slot.root_weak.upgrade(), slot.item_weak.upgrade())
+            else {
+                return false;
+            };
+            let pos = item.position() as usize;
+            if let Some(row) = rows.get(pos) {
+                bind_row_widgets(&root_box, &slot.widgets, row, sel_one, &sel_many);
+            }
+            true
+        });
     }
 
     refresh_inspector_in_place(w, state, on_refresh);
 }
 
-/// Smoothly scrolls the process `ListView` to keep `idx` visible (used by Up/Down/PageUp/PageDown).
+fn update_store_row_in_place(store: &gio::ListStore, idx: u32, row: &ProcessRow) {
+    if let Some(obj) = store.item(idx).and_downcast::<glib::BoxedAnyObject>() {
+        let holder = obj.borrow::<RowHolder>();
+        *holder.row.borrow_mut() = row.clone();
+    }
+}
+
+/// Keeps row `idx` visible ONLY if it is actually outside the viewport — NEVER snaps an already-visible
+/// blue highlighted row to the top of the list!
 pub fn scroll_process_row_into_view(w: &ProcessesWidgets, idx: u32) {
-    if idx < w.list_store.n_items() {
-        w.list_view
-            .scroll_to(idx, gtk::ListScrollFlags::NONE, None);
+    let total = w.list_store.n_items();
+    if idx >= total || total == 0 {
+        return;
+    }
+    let vadj = w.list_scroll.vadjustment();
+    let view_h = vadj.page_size();
+    if view_h <= 1.0 {
+        return;
+    }
+
+    // 1. Check if the target row is currently realized/visible in the viewport!
+    let mut found_bounds: Option<(f64, f64)> = None;
+    let mut min_bound_pos = u32::MAX;
+    let mut max_bound_pos = 0u32;
+
+    for slot in w.bound_slots.borrow().values() {
+        let (Some(root_box), Some(item)) = (slot.root_weak.upgrade(), slot.item_weak.upgrade())
+        else {
+            continue;
+        };
+        let pos = item.position();
+        if pos == gtk::INVALID_LIST_POSITION {
+            continue;
+        }
+        min_bound_pos = min_bound_pos.min(pos);
+        max_bound_pos = max_bound_pos.max(pos);
+        if pos == idx {
+            if let Some(rect) = root_box.compute_bounds(&w.list_scroll) {
+                found_bounds = Some((rect.y() as f64, (rect.y() + rect.height()) as f64));
+            }
+        }
+    }
+
+    let max_scroll = (vadj.upper() - view_h).max(0.0);
+    if let Some((top, bottom)) = found_bounds {
+        // Already completely inside the visible viewport -> DO NOT SCROLL AT ALL!
+        if top >= 2.0 && bottom <= view_h - 2.0 {
+            return;
+        }
+        // Partially below bottom edge -> nudge down by JUST enough to show the row at the bottom!
+        if bottom > view_h - 2.0 {
+            let target = (vadj.value() + (bottom - view_h) + 6.0).clamp(0.0, max_scroll);
+            vadj.set_value(target);
+            return;
+        }
+        // Partially above top edge -> nudge up by JUST enough to show the row at the top!
+        if top < 2.0 {
+            let target = (vadj.value() + top - 6.0).clamp(0.0, max_scroll);
+            vadj.set_value(target);
+            return;
+        }
+        return;
+    }
+
+    // 2. Row is currently off-screen (e.g. Home / End / PageDown / arrow past edge)
+    let est_row_h = (vadj.upper() / total as f64).max(28.0);
+    let est_top = idx as f64 * est_row_h;
+    let est_bottom = est_top + est_row_h;
+    if idx == 0 {
+        vadj.set_value(0.0);
+    } else if idx + 1 >= total {
+        vadj.set_value(max_scroll);
+    } else if idx > max_bound_pos {
+        // Keep newly revealed row cleanly at the BOTTOM of the viewport (not the top!)
+        let target = (est_bottom - view_h + 6.0).clamp(0.0, max_scroll);
+        vadj.set_value(target);
+    } else if idx < min_bound_pos {
+        let target = (est_top - 6.0).clamp(0.0, max_scroll);
+        vadj.set_value(target);
     }
 }
 
