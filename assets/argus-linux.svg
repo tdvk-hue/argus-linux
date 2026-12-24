@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" role="img" aria-label="Argus Linux">
+  <defs>
+    <linearGradient id="tile" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#2d3137"/>
+      <stop offset="1" stop-color="#16181d"/>
+    </linearGradient>
+  </defs>
+  <rect x="12" y="12" width="232" height="232" rx="52" fill="url(#tile)" stroke="#ffffff" stroke-opacity="0.12" stroke-width="3"/>
+  <circle cx="47" cy="40" r="7.5" fill="#4cc2ff"/>
+  <circle cx="71" cy="40" r="7.5" fill="#cfd1d5" fill-opacity="0.7"/>
+  <circle cx="95" cy="40" r="7.5" fill="#cfd1d5" fill-opacity="0.7"/>
+  <!-- Unlit dots -->
+  <g fill="#cfd1d5" fill-opacity="0.14">
+    <circle cx="47" cy="79" r="11.3"/><circle cx="47" cy="111" r="11.3"/><circle cx="47" cy="143" r="11.3"/><circle cx="47" cy="175" r="11.3"/>
+    <circle cx="80" cy="79" r="11.3"/><circle cx="80" cy="111" r="11.3"/><circle cx="80" cy="143" r="11.3"/>
+    <circle cx="112" cy="79" r="11.3"/><circle cx="112" cy="111" r="11.3"/><circle cx="112" cy="143" r="11.3"/><circle cx="112" cy="175" r="11.3"/>
+    <circle cx="144" cy="79" r="11.3"/><circle cx="144" cy="111" r="11.3"/>
+    <circle cx="176" cy="79" r="11.3"/><circle cx="176" cy="111" r="11.3"/><circle cx="176" cy="143" r="11.3"/>
+    <circle cx="209" cy="79" r="11.3"/>
+  </g>
+  <!-- Active bars -->
+  <g fill="#cfd1d5">
+    <circle cx="47" cy="208" r="11.3"/>
+    <circle cx="80" cy="175" r="11.3"/><circle cx="80" cy="208" r="11.3"/>
+    <circle cx="112" cy="208" r="11.3"/>
+    <circle cx="144" cy="143" r="11.3"/><circle cx="144" cy="175" r="11.3"/><circle cx="144" cy="208" r="11.3"/>
+    <circle cx="176" cy="175" r="11.3"/><circle cx="176" cy="208" r="11.3"/>
+  </g>
+  <!-- Latest accent bar -->
+  <g fill="#4cc2ff">
+    <circle cx="209" cy="111" r="11.3"/><circle cx="209" cy="143" r="11.3"/><circle cx="209" cy="175" r="11.3"/><circle cx="209" cy="208" r="11.3"/>
+  </g>
+</svg>

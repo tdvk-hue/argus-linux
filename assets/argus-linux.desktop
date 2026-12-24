@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Argus Linux
+GenericName=Task Manager & System Monitor
+Comment=Fast, modern, information-rich Linux task manager for Fedora & Omarchy
+Exec=argus-linux
+Icon=argus-linux
+Terminal=false
+Categories=System;Monitor;
+Keywords=task manager;system monitor;processes;cpu;gpu;memory;sensors;ports;systemd;argus;omarchy;
+StartupNotify=true
+StartupWMClass=io.argus.linux

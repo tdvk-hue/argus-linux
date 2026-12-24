@@ -1,0 +1,18 @@
+[package]
+name = "argus-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Native Rust + GTK4 + Cairo interface for Argus Linux (Fedora & Omarchy)"
+
+[[bin]]
+name = "argus-linux"
+path = "src/main.rs"
+
+[dependencies]
+argus-core = { path = "../argus-core" }
+argus-view-logic = { path = "../argus-view-logic" }
+chrono = { version = "0.4", features = ["serde"] }
+gtk = { package = "gtk4", version = "0.11", features = ["v4_14"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

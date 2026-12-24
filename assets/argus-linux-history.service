@@ -1,0 +1,14 @@
+[Unit]
+Description=Argus Linux 30-day Resource History Recorder
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/argus-linux --daemon
+Restart=on-failure
+RestartSec=5
+Nice=15
+IOSchedulingClass=idle
+
+[Install]
+WantedBy=default.target

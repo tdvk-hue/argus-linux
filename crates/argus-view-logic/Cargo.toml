@@ -1,0 +1,10 @@
+[package]
+name = "argus-view-logic"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure-Rust view logic for Argus Linux: cell heat, squarified treemap, rate scaling, grouping, and formatting"
+
+[dependencies]
+argus-core = { path = "../argus-core" }
+serde = { version = "1", features = ["derive"] }

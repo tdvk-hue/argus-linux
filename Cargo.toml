@@ -1,0 +1,23 @@
+# Argus Linux: Fast, modern, information-rich task manager for Linux (Fedora & Omarchy)
+# Inspired by and building upon the design and architecture of Ray-lea/Argus (AGPL-3.0-or-later).
+
+[workspace]
+resolver = "3"
+members = [
+    "crates/argus-core",
+    "crates/argus-view-logic",
+    "crates/argus-ui",
+]
+default-members = ["crates/argus-ui"]
+
+[workspace.package]
+version = "1.0.0"
+edition = "2024"
+license = "AGPL-3.0-or-later"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+strip = true
+panic = "abort"
