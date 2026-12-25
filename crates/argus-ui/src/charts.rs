@@ -5,9 +5,63 @@ use argus_view_logic::format::format_rate_nonzero;
 use argus_view_logic::treemap::TreemapRect;
 use chrono::{Local, TimeZone};
 use gtk::cairo::{Context, LinearGradient};
+use gtk::prelude::*;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::f64::consts::PI;
+use std::time::Instant;
 
 const UI_FONT: &str = "Sans";
+
+/// A live chart is redrawn once its curve has moved this many physical pixels.
+const REDRAW_STEP_PX: f64 = 0.5;
+
+struct ChartMotion {
+    drawn_at: Instant,
+    /// Fastest movement of the curve since that draw, in logical pixels per millisecond.
+    px_per_ms: f64,
+}
+
+thread_local! {
+    static CHART_MOTION: RefCell<HashMap<usize, ChartMotion>> = RefCell::new(HashMap::new());
+    static CURRENT_CHART: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Call first in a live chart's draw function, so `queue_chart_if_moved` knows when it was drawn.
+pub fn begin_chart_draw(area: &gtk::DrawingArea) {
+    let key = area.as_ptr() as usize;
+    CURRENT_CHART.set(key);
+    CHART_MOTION.with_borrow_mut(|m| {
+        m.insert(key, ChartMotion { drawn_at: Instant::now(), px_per_ms: 0.0 });
+    });
+}
+
+fn note_chart_speed(px_per_ms: f64) {
+    CHART_MOTION.with_borrow_mut(|m| {
+        if let Some(c) = m.get_mut(&CURRENT_CHART.get()) {
+            c.px_per_ms = c.px_per_ms.max(px_per_ms);
+        }
+    });
+}
+
+fn has_moved(elapsed_ms: f64, px_per_ms: f64, scale: f64) -> bool {
+    elapsed_ms * px_per_ms * scale >= REDRAW_STEP_PX
+}
+
+/// Redraws a gliding chart only when the result would look different. Drawing every chart on
+/// every frame of a 120 Hz screen kept most of a CPU core busy for a few pixels per second.
+pub fn queue_chart_if_moved(area: &gtk::DrawingArea) {
+    let key = area.as_ptr() as usize;
+    let moved = CHART_MOTION.with_borrow(|m| {
+        m.get(&key).is_none_or(|c| {
+            let elapsed_ms = c.drawn_at.elapsed().as_secs_f64() * 1000.0;
+            has_moved(elapsed_ms, c.px_per_ms, area.scale_factor() as f64)
+        })
+    });
+    if moved {
+        area.queue_draw();
+    }
+}
 
 /// Draws the Argus dot-matrix graph brand icon (matching Ray-lea/Argus `resources/logo.svg`).
 pub fn draw_argus_logo(cr: &Context, size: f64, accent: Rgba, ink: Rgba) {
@@ -92,8 +146,9 @@ pub fn draw_kpi_card(
             cr.save().ok();
             cr.rectangle(0.0, top_y, w, bot_y - top_y + 2.0);
             cr.clip();
-            cr.push_group();
-
+            // Fade the curve out behind the big figure. Fading each layer directly avoids an
+            // offscreen group, which cost far more than the curve itself on every redraw.
+            let (fade_l, fade_r) = (w * 0.18, w * 0.64);
             trace_smooth_curve(cr, &pts);
             if let (Some(first), Some(last)) = (pts.first(), pts.last()) {
                 cr.line_to(last.0, bot_y);
@@ -102,22 +157,23 @@ pub fn draw_kpi_card(
                 let fill = LinearGradient::new(0.0, top_y, 0.0, bot_y);
                 fill.add_color_stop_rgba(0.0, color.r, color.g, color.b, 0.30);
                 fill.add_color_stop_rgba(1.0, color.r, color.g, color.b, 0.0);
+                let fade = LinearGradient::new(fade_l, 0.0, fade_r, 0.0);
+                fade.add_color_stop_rgba(0.0, 0.0, 0.0, 0.0, 0.0);
+                fade.add_color_stop_rgba(1.0, 0.0, 0.0, 0.0, 1.0);
+                cr.save().ok();
+                cr.clip();
                 let _ = cr.set_source(&fill);
-                let _ = cr.fill();
+                let _ = cr.mask(&fade);
+                cr.restore().ok();
             }
 
             trace_smooth_curve(cr, &pts);
-            cr.set_source_rgba(color.r, color.g, color.b, 0.95);
+            let line = LinearGradient::new(fade_l, 0.0, fade_r, 0.0);
+            line.add_color_stop_rgba(0.0, color.r, color.g, color.b, 0.0);
+            line.add_color_stop_rgba(1.0, color.r, color.g, color.b, 0.95);
+            let _ = cr.set_source(&line);
             cr.set_line_width(1.65);
             let _ = cr.stroke();
-
-            if let Ok(pat) = cr.pop_group() {
-                let _ = cr.set_source(&pat);
-                let mask = LinearGradient::new(w * 0.18, 0.0, w * 0.64, 0.0);
-                mask.add_color_stop_rgba(0.0, 0.0, 0.0, 0.0, 0.0);
-                mask.add_color_stop_rgba(1.0, 0.0, 0.0, 0.0, 1.0);
-                let _ = cr.mask(&mask);
-            }
             cr.restore().ok();
         }
     }
@@ -753,6 +809,7 @@ fn build_chart_points(
 
     let win_ms = time_win.window_ms.max(1000.0);
     let left_ts = cursor_ms - win_ms;
+    note_chart_speed(w / win_ms);
     let mut out = Vec::with_capacity(n + 2);
 
     // Keep one sample just left of the left border so the smooth Bézier curve exits cleanly off-edge
@@ -774,6 +831,8 @@ fn build_chart_points(
             // Interpolate the live leading tip right at `cursor_ms` so the right border moves smoothly!
             if let Some(p_prev) = prev_pt {
                 let dt = (t - p_prev.ts_ms as f64).max(1.0);
+                let norm = |v: f64| (v / max_val).clamp(0.0, 1.0);
+                note_chart_speed(h * (norm(pt.val) - norm(p_prev.val)).abs() / dt);
                 let frac = ((cursor_ms - p_prev.ts_ms as f64) / dt).clamp(0.0, 1.0);
                 let interp_val = p_prev.val + (pt.val - p_prev.val) * frac;
                 let interp_pt = TimePoint {
@@ -861,4 +920,20 @@ pub fn rounded_rect(cr: &Context, x: f64, y: f64, w: f64, h: f64, r: f64) {
     cr.arc(x + r, y + h - r, r, PI / 2.0, PI);
     cr.arc(x + r, y + r, r, PI, 3.0 * PI / 2.0);
     cr.close_path();
+}
+
+#[cfg(test)]
+mod motion_tests {
+    use super::has_moved;
+
+    #[test]
+    fn chart_redraws_only_after_half_a_physical_pixel() {
+        let slow = 260.0 / 58_000.0; // a KPI card gliding across its one-minute window
+        assert!(!has_moved(8.3, slow, 2.0));
+        assert!(has_moved(60.0, slow, 2.0));
+        // A tall spike moves fast enough to be drawn on every frame.
+        assert!(has_moved(8.3, 0.08, 2.0));
+        // A chart without any movement never asks for a redraw.
+        assert!(!has_moved(60_000.0, 0.0, 2.0));
+    }
 }

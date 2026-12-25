@@ -1,4 +1,4 @@
-use crate::charts::{draw_kpi_card, draw_mini_sparkline, draw_treemap};
+use crate::charts::{begin_chart_draw, queue_chart_if_moved, draw_kpi_card, draw_mini_sparkline, draw_treemap};
 use crate::state::{points_vec, vals_vec, AppState, PageId, PerfDevice, TreemapMetric};
 use crate::theme::heat_class;
 use argus_core::actions::{
@@ -2282,7 +2282,8 @@ fn build_process_inspector(
     mini.set_hexpand(true);
     {
         let st_c = state.clone();
-        mini.set_draw_func(move |_, cr, w, h| {
+        mini.set_draw_func(move |area, cr, w, h| {
+            begin_chart_draw(area);
             let st = st_c.borrow();
             let hist = st
                 .proc_cpu_hist
@@ -2771,14 +2772,14 @@ fn hw_item(
 /// Lightweight 60+ FPS VSync chart redraw for Processes page (zero list/layout churn!).
 pub fn queue_processes_charts(w: &ProcessesWidgets) {
     if w.vitals_box.is_visible() {
-        w.kpi_cpu.queue_draw();
-        w.kpi_mem.queue_draw();
-        w.kpi_disk.queue_draw();
-        w.kpi_net.queue_draw();
-        w.kpi_gpu.queue_draw();
+        queue_chart_if_moved(&w.kpi_cpu);
+        queue_chart_if_moved(&w.kpi_mem);
+        queue_chart_if_moved(&w.kpi_disk);
+        queue_chart_if_moved(&w.kpi_net);
+        queue_chart_if_moved(&w.kpi_gpu);
     }
     if let Some(ref live) = *w.live_proc_labels.borrow() {
-        live.mini.queue_draw();
+        queue_chart_if_moved(&live.mini);
     }
 }
 
@@ -2797,7 +2798,8 @@ where
     area.set_hexpand(true);
 
     let st_c = state;
-    area.set_draw_func(move |_, cr, w, h| {
+    area.set_draw_func(move |area, cr, w, h| {
+        begin_chart_draw(area);
         let st = st_c.borrow();
         draw_fn(&st, cr, w as f64, h as f64);
     });

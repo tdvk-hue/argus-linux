@@ -1,4 +1,4 @@
-use crate::charts::{draw_mini_sparkline, draw_perf_chart};
+use crate::charts::{begin_chart_draw, queue_chart_if_moved, draw_mini_sparkline, draw_perf_chart};
 use crate::pages::processes::clear_box;
 use crate::state::{points_vec, span_label, AppState, PerfDevice};
 use argus_core::types::SensorCategory;
@@ -527,7 +527,8 @@ fn build_cpu_detail(
     chart.set_hexpand(true);
     {
         let st_c = state.clone();
-        chart.set_draw_func(move |_, cr, w, h| {
+        chart.set_draw_func(move |area, cr, w, h| {
+            begin_chart_draw(area);
             let st = st_c.borrow();
             let primary = points_vec(&st.cpu_hist);
             let kernel = if st.prefs.show_kernel_time {
@@ -599,7 +600,8 @@ fn build_cpu_detail(
             area.set_content_height(36);
             area.set_hexpand(true);
             let st_c = state.clone();
-            area.set_draw_func(move |_, cr, w, h| {
+            area.set_draw_func(move |area, cr, w, h| {
+                begin_chart_draw(area);
                 let st = st_c.borrow();
                 let hist = st
                     .core_hist
@@ -646,7 +648,8 @@ fn build_memory_detail(container: &gtk::Box, state: Rc<RefCell<AppState>>) -> Li
     chart.set_hexpand(true);
     {
         let st_c = state.clone();
-        chart.set_draw_func(move |_, cr, w, h| {
+        chart.set_draw_func(move |area, cr, w, h| {
+            begin_chart_draw(area);
             let st = st_c.borrow();
             let hist = points_vec(&st.mem_hist);
             let top_lbl = format_bytes(st.snapshot.memory.total_bytes);
@@ -756,7 +759,8 @@ fn build_disk_detail(container: &gtk::Box, name: &str, state: Rc<RefCell<AppStat
     {
         let st_c = state.clone();
         let dname = name.to_string();
-        chart.set_draw_func(move |_, cr, w, h| {
+        chart.set_draw_func(move |area, cr, w, h| {
+            begin_chart_draw(area);
             let st = st_c.borrow();
             let r_hist = st.disk_read_hist.get(&dname).map(points_vec).unwrap_or_default();
             let w_hist = st.disk_write_hist.get(&dname).map(points_vec).unwrap_or_default();
@@ -826,7 +830,8 @@ fn build_network_detail(
     {
         let st_c = state.clone();
         let nname = name.to_string();
-        chart.set_draw_func(move |_, cr, w, h| {
+        chart.set_draw_func(move |area, cr, w, h| {
+            begin_chart_draw(area);
             let st = st_c.borrow();
             let rx = st.net_rx_hist.get(&nname).map(points_vec).unwrap_or_default();
             let tx = st.net_tx_hist.get(&nname).map(points_vec).unwrap_or_default();
@@ -902,7 +907,8 @@ fn build_gpu_detail(container: &gtk::Box, id: &str, state: Rc<RefCell<AppState>>
     {
         let st_c = state.clone();
         let gid = id.to_string();
-        chart.set_draw_func(move |_, cr, w, h| {
+        chart.set_draw_func(move |area, cr, w, h| {
+            begin_chart_draw(area);
             let st = st_c.borrow();
             let hist = st.gpu_hist.get(&gid).map(points_vec).unwrap_or_default();
             let span = span_label(&hist);
@@ -1238,7 +1244,8 @@ where
     spark.set_content_height(32);
     {
         let st_c = state.clone();
-        spark.set_draw_func(move |_, cr, w, h| {
+        spark.set_draw_func(move |area, cr, w, h| {
+            begin_chart_draw(area);
             let st = st_c.borrow();
             draw_fn(&st, cr, w as f64, h as f64);
         });
@@ -1291,14 +1298,14 @@ fn empty_handles() -> LiveDetailHandles {
 /// Lightweight 60+ FPS VSync chart redraw for Performance page (zero layout/widget churn!).
 pub fn queue_performance_charts(w: &PerformanceWidgets) {
     for h in w.rail_handles.borrow().iter() {
-        h.spark.queue_draw();
+        queue_chart_if_moved(&h.spark);
     }
     if let Some(ref det) = *w.detail_handles.borrow() {
         if let Some(ref c) = det.main_chart {
-            c.queue_draw();
+            queue_chart_if_moved(&c);
         }
         for ec in &det.extra_charts {
-            ec.queue_draw();
+            queue_chart_if_moved(&ec);
         }
     }
 }
